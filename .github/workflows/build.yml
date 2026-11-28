@@ -9,8 +9,12 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.9 }
-      - run: gradle assembleDebug --no-daemon
+      - name: Debug APK
+        run: gradle assembleDebug --no-daemon
+      - name: Release APK (fast, for low-end phones)
+        continue-on-error: true
+        run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: GlassLauncher-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: GlassLauncher
+          path: app/build/outputs/apk/**/*.apk

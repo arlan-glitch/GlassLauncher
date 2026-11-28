@@ -21,7 +21,19 @@ const val DOCK = 4
 const val FIRST_CAP = 16   // page 1: clock widget + 4 rows
 const val PAGE_CAP = 24    // other pages: 6 rows
 
-class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap)
+class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap, val group: String)
+
+fun groupOf(cat: Int): String = when (cat) {
+    android.content.pm.ApplicationInfo.CATEGORY_SOCIAL -> "Social"
+    android.content.pm.ApplicationInfo.CATEGORY_GAME -> "Games"
+    android.content.pm.ApplicationInfo.CATEGORY_AUDIO,
+    android.content.pm.ApplicationInfo.CATEGORY_VIDEO,
+    android.content.pm.ApplicationInfo.CATEGORY_IMAGE -> "Media"
+    android.content.pm.ApplicationInfo.CATEGORY_PRODUCTIVITY,
+    android.content.pm.ApplicationInfo.CATEGORY_NEWS,
+    android.content.pm.ApplicationInfo.CATEGORY_MAPS -> "Productivity"
+    else -> "Utilities"
+}
 
 sealed class Item { abstract val key: String }
 data class AppItem(val pkg: String) : Item() {
@@ -37,7 +49,7 @@ private fun roundIcon(src: Bitmap, px: Int): Bitmap {
     val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
     val c = Canvas(out)
     val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    val r = px * 0.27f
+    val r = px * 0.225f
     c.drawRoundRect(0f, 0f, px.toFloat(), px.toFloat(), r, r, p)
     p.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
     c.drawBitmap(src, 0f, 0f, p)
@@ -47,14 +59,23 @@ private fun roundIcon(src: Bitmap, px: Int): Bitmap {
 fun loadApps(ctx: Context): List<AppInfo> {
     val pm = ctx.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val px = (ctx.resources.displayMetrics.density * 54).toInt().coerceIn(72, 128)
+    val px = (ctx.resources.displayMetrics.density * 56).toInt().coerceIn(72, 132)
     return pm.queryIntentActivities(intent, 0)
         .filter { it.activityInfo.packageName != ctx.packageName }
         .distinctBy { it.activityInfo.packageName }
-        .map {
-            val raw = it.loadIcon(pm).toBitmap(px, px)
-            val icon = roundIcon(raw, px)
-            AppInfo(it.activityInfo.packageName, it.loadLabel(pm).toString(), icon.asImageBitmap())
+        .mapNotNull {
+            // One broken icon must never crash the whole launcher
+            try {
+                val raw = it.loadIcon(pm).toBitmap(px, px)
+                AppInfo(
+                    it.activityInfo.packageName,
+                    it.loadLabel(pm).toString(),
+                    roundIcon(raw, px).asImageBitmap(),
+                    groupOf(it.activityInfo.applicationInfo.category)
+                )
+            } catch (e: Throwable) {
+                null
+            }
         }
         .sortedBy { it.label.lowercase() }
 }

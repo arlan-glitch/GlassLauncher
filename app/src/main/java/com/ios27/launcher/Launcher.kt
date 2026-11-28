@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.ios27.launcher
 
 import android.content.BroadcastReceiver
@@ -25,6 +27,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
@@ -67,12 +71,12 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val ICON = 54.dp
+private val ICON = 56.dp
 private val ScrimBrush = Brush.verticalGradient(
     listOf(Color.Black.copy(.28f), Color.Transparent, Color.Transparent, Color.Black.copy(.38f))
 )
 private val LabelStyle = TextStyle(
-    color = Color.White, fontSize = 11.sp, textAlign = TextAlign.Center,
+    color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
     shadow = Shadow(Color.Black.copy(.55f), Offset(0f, 1.5f), 4f)
 )
 private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
@@ -81,12 +85,14 @@ private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
  * iOS 27-style glass, drawn once and cached: soft vertical fill + hairline edge.
  * No blur, no layers, no motion-reactive highlight -> cheap on low-end GPUs.
  */
-fun Modifier.glass(radius: Dp, a: Float = 0.22f): Modifier = this.drawWithCache {
+fun Modifier.glass(radius: Dp, a: Float = 0.18f): Modifier = this.drawWithCache {
     val r = CornerRadius(radius.toPx())
     val fill = Brush.verticalGradient(
-        listOf(Color.White.copy(a + .10f), Color.White.copy((a - .06f).coerceAtLeast(0f)))
+        listOf(Color.White.copy(a + .12f), Color.White.copy((a - .05f).coerceAtLeast(.02f)))
     )
-    val edge = Brush.verticalGradient(listOf(Color.White.copy(.50f), Color.White.copy(.06f)))
+    val edge = Brush.verticalGradient(
+        listOf(Color.White.copy(.60f), Color.White.copy(.10f), Color.White.copy(.30f))
+    )
     val sw = 0.7.dp.toPx()
     onDrawBehind {
         drawRoundRect(brush = fill, cornerRadius = r)
@@ -107,9 +113,13 @@ class UiState {
 }
 
 fun launchApp(ctx: Context, pkg: String) {
-    ctx.packageManager.getLaunchIntentForPackage(pkg)?.let {
-        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        ctx.startActivity(it)
+    try {
+        ctx.packageManager.getLaunchIntentForPackage(pkg)?.let {
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(it)
+        }
+    } catch (e: Exception) {
+        // app disabled / removed: ignore instead of crashing the launcher
     }
 }
 
@@ -156,17 +166,21 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
         onDispose { ctx.unregisterReceiver(r) }
     }
     LaunchedEffect(tick) {
-        val pair = withContext(Dispatchers.IO) {
-            val list = loadApps(ctx)
-            list to reconcile(ctx, list)
+        try {
+            val pair = withContext(Dispatchers.IO) {
+                val list = loadApps(ctx)
+                list to reconcile(ctx, list)
+            }
+            apps = pair.first
+            model.layout = pair.second
+        } catch (e: Exception) {
+            // keep whatever we already show
         }
-        apps = pair.first
-        model.layout = pair.second
     }
     LaunchedEffect(model.layout) { if (apps.isNotEmpty()) Prefs.save(ctx, model.layout) }
 
     val pages = remember(model.layout.grid) { paginate(model.layout.grid) }
-    val pager = rememberPagerState { pages.size }
+    val pager = rememberPagerState { pages.size + 1 }
     val jiggle = rememberJiggle(ui.editing)
     val drawerVisible by remember { derivedStateOf { ui.drawerP > 0.001f } }
 
@@ -198,7 +212,7 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
     LaunchedEffect(ui.dragKey != null) {
         while (ui.dragKey != null) {
             val x = ui.dragPos.x
-            if (x > screenW - edge && pager.currentPage < pager.pageCount - 1) {
+            if (x > screenW - edge && pager.currentPage < pager.pageCount - 2) {
                 pager.animateScrollToPage(pager.currentPage + 1); delay(500)
             } else if (x < edge && pager.currentPage > 0) {
                 pager.animateScrollToPage(pager.currentPage - 1); delay(500)
@@ -252,7 +266,6 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
     ) {
         Column(
             Modifier.fillMaxSize()
-                .graphicsLayer { alpha = 1f - ui.drawerP * 0.6f }
                 .windowInsetsPadding(WindowInsets.systemBars)
         ) {
             // ---- Home pages (swipe up anywhere here -> app drawer) ----
@@ -271,27 +284,39 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
                 }
             ) {
                 HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = ui.dragKey == null) { p ->
-                    HomePage(p, pages[p.coerceIn(0, pages.lastIndex)], byPkg, ui, jiggle, onTap)
+                    if (p < pages.size) HomePage(p, pages[p], byPkg, ui, jiggle, onTap)
+                    else AppLibrary(apps) { launchApp(ctx, it) }
                 }
             }
 
             // ---- Page dots ----
             Row(
-                Modifier.fillMaxWidth().height(22.dp),
+                Modifier.fillMaxWidth().height(20.dp),
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
             ) {
-                if (pages.size > 1) repeat(pages.size) {
+                val total = pages.size + 1
+                if (total > 1) repeat(total) {
                     Box(
-                        Modifier.padding(horizontal = 3.dp).size(if (it == pager.currentPage) 7.dp else 5.dp)
-                            .clip(CircleShape).background(Color.White.copy(if (it == pager.currentPage) 1f else .45f))
+                        Modifier.padding(horizontal = 3.dp).size(if (it == pager.currentPage) 7.dp else 6.dp)
+                            .clip(CircleShape).background(Color.White.copy(if (it == pager.currentPage) 1f else .4f))
                     )
                 }
             }
 
+            // ---- Search pill (opens the app list) ----
+            Box(
+                Modifier.padding(horizontal = 64.dp, vertical = 4.dp).fillMaxWidth().height(36.dp)
+                    .glass(18.dp, .16f)
+                    .pointerInput(Unit) { detectTapGestures { animateDrawer(1f) } },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Search", color = Color.White.copy(.85f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            }
+
             // ---- Dock ----
             Row(
-                Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp).fillMaxWidth()
-                    .heightIn(min = 84.dp).glass(26.dp, .20f).padding(vertical = 12.dp),
+                Modifier.padding(horizontal = 12.dp).padding(top = 6.dp, bottom = 8.dp).fillMaxWidth()
+                    .heightIn(min = 88.dp).glass(34.dp, .16f).padding(vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically
             ) {
                 model.layout.dock.forEach { item ->
@@ -377,7 +402,7 @@ fun HomePage(
 ) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         if (page == 0) {
-            ClockWidget(Modifier.fillMaxWidth().height(120.dp))
+            ClockWidget(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(116.dp))
         }
         val rows = if (page == 0) 4 else 6
         for (r in 0 until rows) {
@@ -396,13 +421,22 @@ fun HomePage(
 @Composable
 fun ClockWidget(modifier: Modifier) {
     val now = rememberNow()
-    val date = remember(now.toLocalDate()) {
-        now.format(DateTimeFormatter.ofPattern("EEEE, d MMMM", Locale.getDefault()))
+    val day = remember(now.toLocalDate()) {
+        now.format(DateTimeFormatter.ofPattern("EEEE", Locale.getDefault())).uppercase()
     }
-    val shadow = Shadow(Color.Black.copy(.45f), Offset(0f, 2f), 6f)
-    Column(modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.Center) {
-        Text(now.format(TIME_FMT), style = TextStyle(color = Color.White, fontSize = 56.sp, fontWeight = FontWeight.Light, shadow = shadow))
-        Text(date, style = TextStyle(color = Color.White.copy(.9f), fontSize = 14.sp, shadow = shadow))
+    val month = remember(now.toLocalDate()) {
+        now.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
+    }
+    Row(
+        modifier.glass(26.dp, .16f).padding(horizontal = 18.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(verticalArrangement = Arrangement.Center) {
+            Text(day, color = Color(0xFFFF6B6B), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(now.dayOfMonth.toString(), color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.Light)
+            Text(month, color = Color.White.copy(.85f), fontSize = 12.sp)
+        }
+        Text(now.format(TIME_FMT), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Thin)
     }
 }
 
@@ -420,15 +454,15 @@ fun ItemVisual(item: Item, apps: Map<String, AppInfo>, size: Dp) {
 @Composable
 fun FolderIcon(f: FolderItem, apps: Map<String, AppInfo>, size: Dp) {
     Column(
-        Modifier.size(size).glass(14.dp, .24f).padding(5.dp),
+        Modifier.size(size).glass(16.dp, .20f).padding(5.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         f.pkgs.take(9).chunked(3).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 row.forEach { p ->
                     val a = apps[p]
-                    if (a != null) Image(bitmap = a.icon, contentDescription = null, modifier = Modifier.size(13.dp))
-                    else Spacer(Modifier.size(13.dp))
+                    if (a != null) Image(bitmap = a.icon, contentDescription = null, modifier = Modifier.size(14.dp))
+                    else Spacer(Modifier.size(14.dp))
                 }
             }
         }
@@ -475,11 +509,11 @@ fun FolderPanel(
     var name by remember(folder.id) { mutableStateOf(folder.name) }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(.38f))
-            .pointerInput(Unit) { detectTapGestures { onClose(name) } },
+            .pointerInput(name) { detectTapGestures { onClose(name) } },
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.padding(horizontal = 26.dp).fillMaxWidth().glass(30.dp, .26f)
+            Modifier.padding(horizontal = 26.dp).fillMaxWidth().glass(32.dp, .22f)
                 .pointerInput(Unit) { detectTapGestures { } }
                 .padding(18.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -614,5 +648,57 @@ fun AppDrawer(
                 }
             }
         }
+    }
+}
+
+
+@Composable
+fun AppLibrary(apps: List<AppInfo>, onLaunch: (String) -> Unit) {
+    val groups = remember(apps) { apps.groupBy { it.group }.toList().sortedBy { it.first } }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Text(
+            "App Library",
+            style = TextStyle(
+                color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                shadow = Shadow(Color.Black.copy(.45f), Offset(0f, 2f), 6f)
+            ),
+            modifier = Modifier.padding(start = 4.dp, bottom = 14.dp)
+        )
+        groups.chunked(2).forEach { pair ->
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                pair.forEach { g -> LibraryFolder(g.first, g.second, onLaunch, Modifier.weight(1f)) }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+fun LibraryFolder(name: String, list: List<AppInfo>, onLaunch: (String) -> Unit, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.fillMaxWidth().glass(28.dp, .18f).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            list.take(4).chunked(2).forEach { r ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    r.forEach { a ->
+                        Image(
+                            bitmap = a.icon, contentDescription = null,
+                            modifier = Modifier.weight(1f).aspectRatio(1f)
+                                .pointerInput(a.pkg) { detectTapGestures { onLaunch(a.pkg) } }
+                        )
+                    }
+                    if (r.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+        Text(name, style = LabelStyle, modifier = Modifier.padding(top = 6.dp))
     }
 }

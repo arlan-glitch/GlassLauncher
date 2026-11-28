@@ -10,7 +10,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.9 }
       - name: Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Show ALL Kotlin errors (Summary page)
+        if: failure()
+        run: |
+          {
+            echo '### Kotlin errors'
+            echo '```'
+            grep -E '^e: ' build.log | sed 's#file:///home/runner/work/[^/]*/[^/]*/##'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Release APK (fast, for low-end phones)
         continue-on-error: true
         run: gradle assembleRelease --no-daemon

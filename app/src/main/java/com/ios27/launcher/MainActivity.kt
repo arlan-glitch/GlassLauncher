@@ -31,7 +31,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val ok = windowManager.isCrossWindowBlurEnabled
                 window.setBackgroundBlurRadius(if (on && ok) 70 else 0)
-            } catch (e: Throwable) {
+            } catch (_: Throwable) {
             }
         }
     }

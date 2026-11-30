@@ -35,7 +35,7 @@ fun buildProviderRows(ctx: Context): List<ProviderRow> {
         try {
             val label = info.loadLabel(pm) ?: ""
             val app = try {
-                pm.getApplicationLabel(info.providerInfo.applicationInfo).toString()
+                pm.getApplicationLabel(pm.getApplicationInfo(info.provider.packageName, 0)).toString()
             } catch (e: Exception) {
                 info.provider.packageName
             }

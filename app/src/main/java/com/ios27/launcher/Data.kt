@@ -54,7 +54,6 @@ data class FolderItem(val id: String, val name: String, val pkgs: List<String>) 
     override val key: String get() = "f:$id"
 }
 @Immutable
-@Immutable
 data class WidgetItem(
     val id: String,
     val kind: String,          // weather | battery | media | clock | ext

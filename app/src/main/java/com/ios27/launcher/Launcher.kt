@@ -2,6 +2,8 @@
 
 package com.ios27.launcher
 
+import android.app.Activity
+import android.appwidget.AppWidgetProviderInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -67,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -93,7 +96,9 @@ class UiState {
     var drawerP by mutableFloatStateOf(0f)
     var menuOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
+    var pickerOpen by mutableStateOf(false)
     val cells = HashMap<String, Rect>()
+    val widgetCells = HashMap<String, Rect>()
 }
 
 fun launchApp(ctx: Context, pkg: String) {
@@ -176,14 +181,18 @@ fun LauncherApp(homeSignal: Int) {
             }
         }
     }
-    val blurRadius = 1 + (settings.blur.value * 5f).toInt()
-    LaunchedEffect(wall, blurRadius) {
+    // Low = tiny + very soft (frosted). Medium / High keep more detail so the lens has something to bend.
+    val level = settings.level()
+    val blurDiv = if (level >= 3) 4 else if (level == 2) 6 else 8
+    val blurRadius = 1 + (settings.blur.value * (if (level >= 3) 3f else if (level == 2) 4f else 5f)).toInt()
+    LaunchedEffect(wall, blurRadius, blurDiv) {
         val w0 = wall
         if (w0 != null) {
-            val bl = withContext(Dispatchers.IO) { makeBlur(w0, blurRadius) }
+            val bl = withContext(Dispatchers.IO) { makeBlur(w0, blurRadius, blurDiv) }
             env = GlassEnv(bl, bl.asImageBitmap(), rootSize.width.toFloat(), rootSize.height.toFloat())
         }
     }
+    val scrollHolder = remember { ScrollHolder() }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
@@ -194,9 +203,16 @@ fun LauncherApp(homeSignal: Int) {
     }
 
     // ---- pages ----
-    val firstCap = (6 - settings.widgetRows()) * 4
-    val pages = remember(model.layout.grid, firstCap) { paginate(model.layout.grid, firstCap) }
+    val pages = remember(model.layout.grid, model.layout.widgets) { paginate(model.layout.grid, model.layout.widgets) }
     val pager = rememberPagerState { pages.size + 1 }
+    // Liquid glass flows with the swipe (Medium / High only)
+    LaunchedEffect(pager, level) {
+        if (level >= 2) {
+            snapshotFlow { pager.currentPageOffsetFraction }.collect { scrollHolder.x = it }
+        } else {
+            scrollHolder.x = 0f
+        }
+    }
     val jiggle = rememberJiggle(ui.editing && settings.animations.value > 0)
     val drawerVisible by remember { derivedStateOf { ui.drawerP > 0.001f } }
 
@@ -216,8 +232,9 @@ fun LauncherApp(homeSignal: Int) {
             pager.animateScrollToPage(0)
         }
     }
-    BackHandler(enabled = ui.editing || ui.openFolder != null || drawerVisible || ui.menuOpen || ui.settingsOpen) {
+    BackHandler(enabled = ui.editing || ui.openFolder != null || drawerVisible || ui.menuOpen || ui.settingsOpen || ui.pickerOpen) {
         when {
+            ui.pickerOpen -> { ui.pickerOpen = false }
             ui.settingsOpen -> { ui.settingsOpen = false }
             ui.menuOpen -> { ui.menuOpen = false }
             ui.openFolder != null -> { ui.openFolder = null }
@@ -257,6 +274,81 @@ fun LauncherApp(homeSignal: Int) {
         ui.dragKey = null
     }
 
+    // ---- widgets from other apps ----
+    var providerRows by remember { mutableStateOf<List<ProviderRow>>(emptyList()) }
+    var pendingId by remember { mutableIntStateOf(-1) }
+    var pendingInfo by remember { mutableStateOf<AppWidgetProviderInfo?>(null) }
+    LaunchedEffect(ui.pickerOpen) {
+        if (ui.pickerOpen) providerRows = withContext(Dispatchers.IO) { buildProviderRows(ctx) }
+    }
+    fun targetPage(): Int = pager.currentPage.coerceAtMost((pages.size - 1).coerceAtLeast(0))
+    fun placeWidget(kind: String, appId: Int, provider: String, sc: Int, sr: Int): Boolean {
+        val lay = model.layout
+        val spot = lay.findFree(targetPage(), sc, sr) ?: return false
+        val w = WidgetItem(
+            "w" + System.nanoTime(), kind, appId, provider, spot.first, spot.second, spot.third, sc, sr
+        )
+        model.commit(lay.withWidget(w))
+        scope.launch { pager.animateScrollToPage(spot.first) }
+        return true
+    }
+    fun finishExternal(id: Int, info: AppWidgetProviderInfo) {
+        val dm = ctx.resources.displayMetrics
+        val cellW = (dm.widthPixels / dm.density - 28f) / 4f
+        val sp = spanFor(info, ctx, cellW, 92f)
+        if (!placeWidget("ext", id, info.provider.flattenToString(), sp.first, sp.second)) {
+            WidgetBridge.delete(ctx, id)
+        }
+        pendingId = -1; pendingInfo = null
+        ui.pickerOpen = false
+    }
+    fun afterBind(id: Int, info: AppWidgetProviderInfo) {
+        val act = ctx as? Activity
+        if (info.configure != null && act != null) {
+            try { WidgetBridge.configure(act, id) } catch (e: Exception) { finishExternal(id, info) }
+        } else {
+            finishExternal(id, info)
+        }
+    }
+    fun addExternal(info: AppWidgetProviderInfo) {
+        val act = ctx as? Activity ?: return
+        val id = try { WidgetBridge.allocate(ctx) } catch (e: Exception) { return }
+        pendingId = id; pendingInfo = info
+        if (WidgetBridge.tryBind(ctx, id, info)) afterBind(id, info)
+        else {
+            try { WidgetBridge.askBind(act, id, info) } catch (e: Exception) {
+                WidgetBridge.delete(ctx, id); pendingId = -1; pendingInfo = null
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        WidgetBridge.onResult = { req, ok ->
+            val info = pendingInfo
+            val id = pendingId
+            if (info != null && id >= 0) {
+                if (!ok) {
+                    WidgetBridge.delete(ctx, id); pendingId = -1; pendingInfo = null
+                } else if (req == WidgetBridge.REQ_BIND) {
+                    afterBind(id, info)
+                } else if (req == WidgetBridge.REQ_CONFIG) {
+                    finishExternal(id, info)
+                }
+            }
+        }
+        onDispose { WidgetBridge.onResult = null }
+    }
+    val addBuiltin: (String) -> Unit = { kind ->
+        val sc = when (kind) { "media" -> 4; "clock" -> 2; else -> 2 }
+        val sr = when (kind) { "media" -> 1; else -> 2 }
+        placeWidget(kind, 0, "", sc, sr)
+        ui.pickerOpen = false
+    }
+    val changeWidget: (WidgetItem) -> Unit = { w -> model.commit(model.layout.updateWidget(w)) }
+    val removeWidget: (WidgetItem) -> Unit = { w ->
+        if (w.kind == "ext") WidgetBridge.delete(ctx, w.appWidgetId)
+        model.commit(model.layout.withoutWidget(w.id))
+    }
+
     val onTap: (Item) -> Unit = { item ->
         when (item) {
             is AppItem -> { launchApp(ctx, item.pkg) }
@@ -266,7 +358,7 @@ fun LauncherApp(homeSignal: Int) {
     val iconDp = settings.iconSize.value.dp
     val dragHalf = with(density) { (iconDp / 2).toPx() }
 
-    CompositionLocalProvider(LocalSettings provides settings, LocalGlass provides env) {
+    CompositionLocalProvider(LocalSettings provides settings, LocalGlass provides env, LocalScroll provides scrollHolder) {
         Box(
             Modifier.fillMaxSize().background(Color.Black)
                 .onSizeChanged { rootSize = it }
@@ -276,8 +368,12 @@ fun LauncherApp(homeSignal: Int) {
                             if (ui.openFolder == null && ui.drawerP < 0.02f && !ui.settingsOpen && !ui.menuOpen) {
                                 var hit: String? = null
                                 for ((k, r) in ui.cells) if (r.contains(off)) { hit = k; break }
+                                var wHit = false
+                                for ((_, r) in ui.widgetCells) if (r.contains(off)) { wHit = true; break }
                                 if (hit != null) {
                                     ui.editing = true; ui.dragKey = hit; ui.dragPos = off
+                                } else if (wHit) {
+                                    ui.editing = true
                                 } else if (!ui.editing) {
                                     ui.menuOpen = true
                                 }
@@ -304,7 +400,16 @@ fun LauncherApp(homeSignal: Int) {
                     .drawBehind { drawRect(Color.Black.copy(alpha = settings.dim.value)) }
             )
 
-            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
+            Column(
+                Modifier.fillMaxSize()
+                    .then(
+                        if (level >= 2) Modifier.graphicsLayer {
+                            val sc = 1f - 0.06f * ui.drawerP
+                            scaleX = sc; scaleY = sc
+                        } else Modifier
+                    )
+                    .windowInsetsPadding(WindowInsets.systemBars)
+            ) {
                 // ---- Home pages (swipe up anywhere here -> app list) ----
                 Box(
                     Modifier.weight(1f).pointerInput(Unit) {
@@ -321,7 +426,7 @@ fun LauncherApp(homeSignal: Int) {
                     }
                 ) {
                     HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = ui.dragKey == null) { p ->
-                        if (p < pages.size) HomePage(p, pages[p], byPkg, ui, jiggle, weather, onTap)
+                        if (p < pages.size) HomePage(p, pages[p], model.layout.widgets.filter { it.page == p }, byPkg, ui, jiggle, weather, onTap, changeWidget, removeWidget, pages.size)
                         else AppLibrary(apps) { launchApp(ctx, it) }
                     }
                 }
@@ -393,7 +498,7 @@ fun LauncherApp(homeSignal: Int) {
             // ---- App list ----
             if (drawerVisible) {
                 AppDrawer(
-                    apps = apps, ui = ui,
+                    apps = apps, ui = ui, level = level,
                     onLaunch = { launchApp(ctx, it); animateDrawer(0f) },
                     onClose = { animateDrawer(0f) },
                     onHandleDrag = { dy -> ui.drawerP = (ui.drawerP - dy / 1400f).coerceIn(0f, 1f) },
@@ -436,6 +541,7 @@ fun LauncherApp(homeSignal: Int) {
                 ) {
                     GlassPill("Undo", model.undoStack.isNotEmpty()) { model.undo() }
                     GlassPill("Redo", model.redoStack.isNotEmpty()) { model.redo() }
+                    GlassPill("+ Widget") { ui.pickerOpen = true }
                     Spacer(Modifier.weight(1f))
                     GlassPill("Done") { ui.editing = false; ui.dragKey = null }
                 }
@@ -450,6 +556,7 @@ fun LauncherApp(homeSignal: Int) {
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         MenuButton("Edit") { ui.menuOpen = false; ui.editing = true }
+                        MenuButton("Widgets") { ui.menuOpen = false; ui.pickerOpen = true }
                         MenuButton("Wallpaper") { ui.menuOpen = false; pick.launch("image/*") }
                         MenuButton("Settings") { ui.menuOpen = false; ui.settingsOpen = true }
                     }
@@ -469,6 +576,16 @@ fun LauncherApp(homeSignal: Int) {
                 }
             }
 
+            // ---- Widget picker ----
+            if (ui.pickerOpen) {
+                WidgetPicker(
+                    rows = providerRows,
+                    onBuiltin = addBuiltin,
+                    onExternal = { addExternal(it) },
+                    onClose = { ui.pickerOpen = false }
+                )
+            }
+
             // ---- Settings (on top of everything) ----
             if (ui.settingsOpen) {
                 SettingsScreen(
@@ -479,7 +596,9 @@ fun LauncherApp(homeSignal: Int) {
                         File(ctx.filesDir, "wallpaper.jpg").delete()
                         settings.wallVer.value = settings.wallVer.value + 1
                     },
-                    onResetLayout = { Prefs.clearLayout(ctx); tick++ }
+                    onResetLayout = { Prefs.clearLayout(ctx); tick++ },
+                    onAddWidget = { ui.settingsOpen = false; ui.pickerOpen = true },
+                    onResetWidgets = { model.commit(model.layout.copy(widgets = defaultWidgets())) }
                 )
             }
         }
@@ -507,34 +626,160 @@ fun GlassPill(text: String, enabled: Boolean = true, onClick: () -> Unit) {
 
 @Composable
 fun HomePage(
-    page: Int, items: List<Item>, apps: Map<String, AppInfo>, ui: UiState,
-    jiggle: State<Float>, weather: Weather?, onTap: (Item) -> Unit
+    page: Int, items: List<Item>, widgets: List<WidgetItem>, apps: Map<String, AppInfo>, ui: UiState,
+    jiggle: State<Float>, weather: Weather?, onTap: (Item) -> Unit,
+    onWidgetChange: (WidgetItem) -> Unit, onWidgetRemove: (WidgetItem) -> Unit, pageCount: Int
 ) {
-    val st = LocalSettings.current
-    val showTop = page == 0 && (st.wWeather.value || st.wBattery.value)
-    val showMedia = page == 0 && st.wMedia.value
-    val rows = if (page == 0) 6 - st.widgetRows() else 6
-    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-        if (showTop) {
-            Row(
-                Modifier.fillMaxWidth().weight(2f).padding(vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                if (st.wWeather.value) WeatherWidget(weather, st.tempF.value, Modifier.weight(1f).fillMaxHeight())
-                if (st.wBattery.value) BatteryWidget(Modifier.weight(1f).fillMaxHeight())
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        val cellW = maxWidth / GRID_C
+        val cellH = maxHeight / GRID_R
+        // cells covered by widgets are not available to icons
+        val occ = BooleanArray(GRID_C * GRID_R)
+        for (w in widgets) {
+            for (r in w.row until minOf(w.row + w.spanR, GRID_R)) {
+                for (c in w.col until minOf(w.col + w.spanC, GRID_C)) occ[r * GRID_C + c] = true
             }
         }
-        if (showMedia) {
-            MediaWidget(Modifier.fillMaxWidth().weight(0.8f).padding(vertical = 5.dp))
+        var idx = 0
+        for (cell in 0 until GRID_C * GRID_R) {
+            if (occ[cell]) continue
+            val item = items.getOrNull(idx) ?: break
+            idx++
+            key(item.key) {
+                Box(
+                    Modifier.offset(cellW * (cell % GRID_C), cellH * (cell / GRID_C)).size(cellW, cellH),
+                    contentAlignment = Alignment.Center
+                ) { ItemCell(item, apps, ui, jiggle, true, onTap) }
+            }
         }
-        for (r in 0 until rows) {
-            Row(Modifier.fillMaxWidth().weight(1f)) {
-                for (c in 0 until 4) {
-                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        val item = items.getOrNull(r * 4 + c)
-                        if (item != null) key(item.key) { ItemCell(item, apps, ui, jiggle, true, onTap) }
+        for (w in widgets) {
+            key(w.id) {
+                WidgetSlot(w, widgets, page, pageCount, cellW, cellH, weather, ui, onWidgetChange, onWidgetRemove)
+            }
+        }
+    }
+}
+
+/** One free-placed widget. In edit mode: drag to move (snaps to cells), corner handle to resize, x to remove. */
+@Composable
+fun WidgetSlot(
+    w: WidgetItem, onPage: List<WidgetItem>, page: Int, pageCount: Int,
+    cellW: Dp, cellH: Dp, weather: Weather?, ui: UiState,
+    onChange: (WidgetItem) -> Unit, onRemove: (WidgetItem) -> Unit
+) {
+    val st = LocalSettings.current
+    val density = LocalDensity.current
+    val cwPx = with(density) { cellW.toPx() }
+    val chPx = with(density) { cellH.toPx() }
+    var off by remember(w.id, w.col, w.row, w.spanC, w.spanR) { mutableStateOf(Offset.Zero) }
+    var grow by remember(w.id, w.col, w.row, w.spanC, w.spanR) { mutableStateOf(Offset.Zero) }
+    DisposableEffect(w.id) { onDispose { ui.widgetCells.remove(w.id) } }
+
+    fun free(c: Int, r: Int, sc: Int, sr: Int): Boolean {
+        if (c < 0 || r < 0 || sc < 1 || sr < 1 || c + sc > GRID_C || r + sr > GRID_R) return false
+        for (o in onPage) {
+            if (o.id == w.id) continue
+            val apart = c >= o.col + o.spanC || c + sc <= o.col || r >= o.row + o.spanR || r + sr <= o.row
+            if (!apart) return false
+        }
+        return true
+    }
+
+    val liveW = cellW * w.spanC + with(density) { grow.x.toDp() }
+    val liveH = cellH * w.spanR + with(density) { grow.y.toDp() }
+    Box(
+        Modifier
+            .offset(cellW * w.col, cellH * w.row)
+            .size(liveW.coerceAtLeast(cellW * 0.9f), liveH.coerceAtLeast(cellH * 0.9f))
+            .graphicsLayer { translationX = off.x; translationY = off.y }
+            .onGloballyPositioned { ui.widgetCells[w.id] = it.boundsInRoot() }
+    ) {
+        val wide = w.spanC >= w.spanR * 2
+        val pad = 5.dp
+        val inner = Modifier.fillMaxSize().padding(pad)
+        when (w.kind) {
+            "weather" -> WeatherWidget(weather, st.tempF.value, wide, inner)
+            "battery" -> BatteryWidget(wide, inner)
+            "media" -> MediaWidget(inner)
+            "clock" -> ClockWidget(wide, inner)
+            else -> ExtWidget(w, 26, inner)
+        }
+        if (ui.editing) {
+            // touch shield + move gesture
+            Box(
+                Modifier.fillMaxSize()
+                    .drawBehind {
+                        drawRoundRect(
+                            Color.White.copy(.85f), Offset(2.dp.toPx(), 2.dp.toPx()),
+                            androidx.compose.ui.geometry.Size(size.width - 4.dp.toPx(), size.height - 4.dp.toPx()),
+                            androidx.compose.ui.geometry.CornerRadius(26.dp.toPx()),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx())
+                        )
                     }
+                    .pointerInput(w.id, w.col, w.row, w.spanC, w.spanR) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                val nc = ((w.col * cwPx + off.x) / cwPx).roundToInt()
+                                val nr = ((w.row * chPx + off.y) / chPx).roundToInt()
+                                if ((nc != w.col || nr != w.row) && free(nc, nr, w.spanC, w.spanR)) {
+                                    onChange(w.copy(col = nc, row = nr))
+                                }
+                                off = Offset.Zero
+                            },
+                            onDragCancel = { off = Offset.Zero }
+                        ) { change, amount ->
+                            change.consume()
+                            off = off + amount
+                        }
+                    }
+            )
+            // remove
+            Text(
+                "\u2715", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.TopStart).padding(2.dp).size(28.dp).glass(14.dp, .35f)
+                    .pointerInput(w.id) { detectTapGestures { onRemove(w) } }
+                    .padding(top = 5.dp)
+            )
+            // move to previous / next page
+            Row(Modifier.align(Alignment.TopEnd).padding(2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (page > 0) {
+                    Text(
+                        "\u25C0", color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.size(28.dp).glass(14.dp, .35f)
+                            .pointerInput(w.id) { detectTapGestures { onChange(w.copy(page = page - 1)) } }
+                            .padding(top = 6.dp)
+                    )
                 }
+                Text(
+                    "\u25B6", color = Color.White, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.size(28.dp).glass(14.dp, .35f)
+                        .pointerInput(w.id) { detectTapGestures { onChange(w.copy(page = page + 1)) } }
+                        .padding(top = 6.dp)
+                )
+            }
+            // resize handle
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(4.dp).size(30.dp).glass(15.dp, .40f)
+                    .pointerInput(w.id, w.col, w.row, w.spanC, w.spanR) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                val nsc = ((w.spanC * cwPx + grow.x) / cwPx).roundToInt().coerceIn(1, GRID_C - w.col)
+                                val nsr = ((w.spanR * chPx + grow.y) / chPx).roundToInt().coerceIn(1, GRID_R - w.row)
+                                if ((nsc != w.spanC || nsr != w.spanR) && free(w.col, w.row, nsc, nsr)) {
+                                    onChange(w.copy(spanC = nsc, spanR = nsr))
+                                }
+                                grow = Offset.Zero
+                            },
+                            onDragCancel = { grow = Offset.Zero }
+                        ) { change, amount ->
+                            change.consume()
+                            grow = grow + amount
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("\u2922", color = Color.White, fontSize = 14.sp)
             }
         }
     }
@@ -661,7 +906,7 @@ fun FolderPanel(
 
 @Composable
 fun AppDrawer(
-    apps: List<AppInfo>, ui: UiState,
+    apps: List<AppInfo>, ui: UiState, level: Int,
     onLaunch: (String) -> Unit, onClose: () -> Unit,
     onHandleDrag: (Float) -> Unit, onHandleRelease: () -> Unit, onWebSearch: (String) -> Unit
 ) {
@@ -683,13 +928,17 @@ fun AppDrawer(
         m
     }
 
-    Box(
-        Modifier.fillMaxSize()
-            .graphicsLayer { translationY = (1f - ui.drawerP) * size.height }
-            .pointerInput(Unit) { detectTapGestures { } }
-    ) {
-        FrostedBackdrop(Modifier.fillMaxSize(), 0.5f)
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
+        // The backdrop stays fixed on the screen and fades in: the home screen itself blurs (no sliding sticker)
+        FrostedBackdrop(Modifier.fillMaxSize(), 0.5f) { ui.drawerP }
+        Column(
+            Modifier.fillMaxSize()
+                .graphicsLayer {
+                    translationY = (1f - ui.drawerP) * size.height * 0.28f
+                    if (level >= 2) alpha = ui.drawerP
+                }
+                .windowInsetsPadding(WindowInsets.systemBars)
+        ) {
             Box(
                 Modifier.fillMaxWidth().height(30.dp)
                     .pointerInput(Unit) {

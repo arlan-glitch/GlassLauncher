@@ -48,6 +48,7 @@ class Settings(ctx: Context) {
     val blur = FloatPref(sp, "blur", 0.6f)
     val depth = FloatPref(sp, "depth", 0.5f)
     val edgeLight = FloatPref(sp, "edgeLight", 0.6f)
+    val lens = FloatPref(sp, "lens", 0.5f)
     val tintDark = BoolPref(sp, "tintDark", true)
 
     // Home screen

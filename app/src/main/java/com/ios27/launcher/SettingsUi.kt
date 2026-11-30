@@ -136,7 +136,8 @@ fun ButtonRow(label: String, onClick: () -> Unit) {
 @Composable
 fun SettingsScreen(
     st: Settings, onClose: () -> Unit, onPickWallpaper: () -> Unit,
-    onResetWallpaper: () -> Unit, onResetLayout: () -> Unit
+    onResetWallpaper: () -> Unit, onResetLayout: () -> Unit,
+    onAddWidget: () -> Unit, onResetWidgets: () -> Unit
 ) {
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
         FrostedBackdrop(Modifier.fillMaxSize(), 0.55f)
@@ -158,9 +159,12 @@ fun SettingsScreen(
                         st.glassLevel.value = it
                     }
                     Text(
-                        "Low = frosted picture, lightest. Medium adds depth and light. High adds a light sheen.",
+                        "Low = performance: frosted picture, no motion effects.\n" +
+                            "Medium = balanced: liquid lens that flows while you swipe, depth and light.\n" +
+                            "High = visuals: stronger edge refraction, colour-split rim and sheen (still no live GPU blur).",
                         color = Color.White.copy(.6f), fontSize = 12.sp
                     )
+                    SliderPrefRow("Liquid lens (Medium / High)", st.lens)
                     SliderPrefRow("Transparency", st.transparency)
                     SliderPrefRow("Blur", st.blur)
                     SliderPrefRow("Depth", st.depth)
@@ -179,9 +183,12 @@ fun SettingsScreen(
                     ToggleRow("Assistant button", st.showAi)
                 }
                 SectionCard("WIDGETS") {
-                    ToggleRow("Weather", st.wWeather)
-                    ToggleRow("Battery", st.wBattery)
-                    ToggleRow("Media", st.wMedia)
+                    ButtonRow("Add widget (Comet or from your apps)", onAddWidget)
+                    ButtonRow("Reset widgets to default", onResetWidgets)
+                    Text(
+                        "Widgets can go anywhere: long-press an empty spot > Edit, then drag to move, corner to resize.",
+                        color = Color.White.copy(.6f), fontSize = 12.sp
+                    )
                     ChoiceRow("Temperature", listOf("\u00B0C", "\u00B0F"), if (st.tempF.value) 1 else 0) {
                         st.tempF.value = it == 1
                     }

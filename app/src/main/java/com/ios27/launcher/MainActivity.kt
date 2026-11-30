@@ -24,6 +24,24 @@ class MainActivity : ComponentActivity() {
         setContent { LauncherApp(homeSignal) }
     }
 
+    override fun onStart() {
+        super.onStart()
+        WidgetBridge.start(this)
+    }
+
+    override fun onStop() {
+        WidgetBridge.stop(this)
+        super.onStop()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == WidgetBridge.REQ_BIND || requestCode == WidgetBridge.REQ_CONFIG) {
+            WidgetBridge.onResult?.invoke(requestCode, resultCode == RESULT_OK)
+        }
+    }
+
     // Home button pressed while the launcher is already open
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

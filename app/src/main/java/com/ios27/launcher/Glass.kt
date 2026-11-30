@@ -10,14 +10,14 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.net.Uri
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -30,12 +30,14 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlin.math.abs
 import java.io.FileOutputStream
 
 /** Shared "frosted picture": a tiny pre-blurred copy of the wallpaper. No GPU blur at runtime. */
@@ -43,6 +45,12 @@ import java.io.FileOutputStream
 class GlassEnv(val blur: Bitmap?, val image: ImageBitmap?, val w: Float, val h: Float)
 
 val LocalGlass = compositionLocalOf { GlassEnv(null, null, 1f, 1f) }
+
+/** Pager scroll offset (-0.5..0.5). Liquid glass reads it so the glass "flows" while you swipe. */
+class ScrollHolder {
+    var x by mutableFloatStateOf(0f)
+}
+val LocalScroll = compositionLocalOf { ScrollHolder() }
 
 // ---------------------------------------------------------------- wallpaper
 
@@ -150,9 +158,9 @@ private fun boxPass(inp: IntArray, out: IntArray, w: Int, h: Int, r: Int, horiz:
     }
 }
 
-fun makeBlur(src: Bitmap, radius: Int): Bitmap {
-    val bw = (src.width / 8).coerceAtLeast(16)
-    val bh = (src.height / 8).coerceAtLeast(16)
+fun makeBlur(src: Bitmap, radius: Int, div: Int): Bitmap {
+    val bw = (src.width / div).coerceAtLeast(16)
+    val bh = (src.height / div).coerceAtLeast(16)
     val small = Bitmap.createScaledBitmap(src, bw, bh, true)
     val a = IntArray(bw * bh)
     val b = IntArray(bw * bh)
@@ -188,14 +196,17 @@ fun Modifier.glass(radius: Dp, a: Float = 0.18f): Modifier = this.drawWithCache 
 }
 
 /**
- * Frosted glass: samples the pre-blurred wallpaper at this surface's position, tints it,
- * then adds depth / highlight / rim according to the graphics level and the sliders.
- * Brushes are cached; only alpha changes per frame.
+ * Liquid glass.
+ *  Low    : frosted picture (pre-blurred wallpaper sampled at this position) + tint + rim. Lightest.
+ *  Medium : + lens (the glass magnifies what is behind it) that flows with the pager swipe, depth, highlight.
+ *  High   : + stronger edge refraction ring, colour-split rim and sheen.
+ * Brushes are cached; only a few numbers change per frame.
  */
 @Composable
 fun Modifier.frosted(radius: Dp): Modifier {
     val st = LocalSettings.current
     val env = LocalGlass.current
+    val scroll = LocalScroll.current
     val pos = remember { mutableStateOf(Offset.Zero) }
     return this
         .onGloballyPositioned { pos.value = it.positionInRoot() }
@@ -207,6 +218,14 @@ fun Modifier.frosted(radius: Dp): Modifier {
             paint.isFilterBitmap = true
             val shader = if (bmp != null) BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) else null
             if (shader != null) paint.shader = shader
+            // second sampler for the refracting edge ring (High)
+            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            ringPaint.isFilterBitmap = true
+            ringPaint.style = Paint.Style.STROKE
+            val ringW = minOf(radius.toPx() * 0.55f, 16.dp.toPx())
+            ringPaint.strokeWidth = ringW
+            val shader2 = if (bmp != null) BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) else null
+            if (shader2 != null) ringPaint.shader = shader2
             val m = Matrix()
             val sw = 0.8.dp.toPx()
             val depthBrush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black))
@@ -220,19 +239,41 @@ fun Modifier.frosted(radius: Dp): Modifier {
             val rimBrush = Brush.verticalGradient(
                 listOf(Color.White, Color.White.copy(.18f), Color.White.copy(.5f))
             )
+            val cyan = Color(0xFF55E1FF)
+            val magenta = Color(0xFFFF6EE7)
             onDrawBehind {
+                val lvl = st.level()
                 if (shader != null && bmp != null) {
-                    m.setScale(env.w / bmp.width, env.h / bmp.height)
-                    m.postTranslate(-pos.value.x, -pos.value.y)
+                    val sx = env.w / bmp.width
+                    val sy = env.h / bmp.height
+                    val cx = pos.value.x + size.width / 2f
+                    val cy = pos.value.y + size.height / 2f
+                    // lens: magnify around the centre, plus a sideways flow while the pager moves
+                    val flow = if (lvl >= 2) scroll.x else 0f
+                    val lens = if (lvl >= 2) st.lens.value else 0f
+                    val z = 1f + 0.10f * lens + 0.35f * lens * abs(flow)
+                    val shiftX = -flow * env.w * 0.30f * lens
+                    m.setScale(z * sx, z * sy)
+                    m.postTranslate(cx * (1f - z) - z * shiftX - pos.value.x, cy * (1f - z) - pos.value.y)
                     shader.setLocalMatrix(m)
                     drawIntoCanvas { c ->
                         c.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, r, r, paint)
+                    }
+                    if (lvl >= 3 && shader2 != null) {
+                        // edge refraction: the outer ring samples a much stronger zoom
+                        val z2 = z * (1.25f + 0.5f * lens)
+                        m.setScale(z2 * sx, z2 * sy)
+                        m.postTranslate(cx * (1f - z2) - z2 * shiftX - pos.value.x, cy * (1f - z2) - pos.value.y)
+                        shader2.setLocalMatrix(m)
+                        val h = ringW / 2f
+                        drawIntoCanvas { c ->
+                            c.nativeCanvas.drawRoundRect(h, h, size.width - h, size.height - h, r - h, r - h, ringPaint)
+                        }
                     }
                 }
                 val base = if (st.tintDark.value) Color.Black else Color.White
                 val a = (0.62f - 0.5f * st.transparency.value).coerceIn(0.04f, 0.7f)
                 drawRoundRect(base.copy(alpha = a), cornerRadius = corner)
-                val lvl = st.level()
                 val edge = st.edgeLight.value
                 if (lvl >= 2) {
                     drawRoundRect(brush = depthBrush, cornerRadius = corner, alpha = 0.35f * st.depth.value)
@@ -240,6 +281,16 @@ fun Modifier.frosted(radius: Dp): Modifier {
                 }
                 if (lvl >= 3) {
                     drawRoundRect(brush = sheenBrush, cornerRadius = corner, alpha = 0.20f * edge)
+                    // colour split on the rim
+                    val o = 1.2.dp.toPx()
+                    drawRoundRect(
+                        color = cyan, topLeft = Offset(sw / 2 + o, sw / 2), size = Size(size.width - sw, size.height - sw),
+                        cornerRadius = corner, alpha = 0.30f * edge, style = Stroke(sw)
+                    )
+                    drawRoundRect(
+                        color = magenta, topLeft = Offset(sw / 2 - o, sw / 2), size = Size(size.width - sw, size.height - sw),
+                        cornerRadius = corner, alpha = 0.30f * edge, style = Stroke(sw)
+                    )
                 }
                 drawRoundRect(
                     brush = rimBrush, topLeft = Offset(sw / 2, sw / 2),
@@ -250,18 +301,27 @@ fun Modifier.frosted(radius: Dp): Modifier {
         }
 }
 
-/** Full-screen frosted backdrop (drawer, settings): the blurred wallpaper + a dark tint. */
+/**
+ * Full-screen frosted backdrop (drawer, settings). Drawn in SCREEN coordinates, so when it fades in with
+ * [progress] it feels like the home screen itself is blurring, not a sticker sliding over it.
+ */
 @Composable
-fun FrostedBackdrop(modifier: Modifier = Modifier, tint: Float = 0.45f) {
+fun FrostedBackdrop(modifier: Modifier = Modifier, tint: Float = 0.45f, progress: (() -> Float)? = null) {
     val env = LocalGlass.current
     val img = env.image
-    Box(modifier.background(Color.Black)) {
-        if (img != null) {
-            Image(
-                bitmap = img, contentDescription = null, contentScale = ContentScale.FillBounds,
-                modifier = Modifier.fillMaxSize()
-            )
+    Box(
+        modifier.drawBehind {
+            val a = if (progress != null) progress().coerceIn(0f, 1f) else 1f
+            if (img != null) {
+                drawImage(
+                    image = img, dstSize = IntSize(size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1)),
+                    alpha = a
+                )
+                drawRect(Color.Black.copy(alpha = tint * a))
+            } else {
+                drawRect(Color.Black.copy(alpha = 0.85f * a))
+            }
         }
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(if (img != null) tint else 0.85f)))
-    }
+    )
 }
+

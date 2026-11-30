@@ -1,9 +1,10 @@
 package com.ios27.launcher
 
 import android.content.Intent
-import android.os.Build
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
@@ -14,25 +15,18 @@ class MainActivity : ComponentActivity() {
     private var homeSignal by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        // Transparent bars with light icons (the launcher draws its own dark-ish wallpaper)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
-        setContent { LauncherApp(homeSignal) { on -> setBlur(on) } }
+        setContent { LauncherApp(homeSignal) }
     }
 
-    // Home button pressed while launcher is already open
+    // Home button pressed while the launcher is already open
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         homeSignal++
-    }
-
-    // Real wallpaper blur (Android 12+). Only used in "Full" glass mode.
-    private fun setBlur(on: Boolean) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            try {
-                val ok = windowManager.isCrossWindowBlurEnabled
-                window.setBackgroundBlurRadius(if (on && ok) 70 else 0)
-            } catch (e: Throwable) {
-            }
-        }
     }
 }

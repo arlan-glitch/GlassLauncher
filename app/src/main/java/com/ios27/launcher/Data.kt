@@ -5,6 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Shader
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.Drawable
+import androidx.compose.runtime.Immutable
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
@@ -21,7 +28,10 @@ const val DOCK = 4
 const val FIRST_CAP = 16   // page 1: clock widget + 4 rows
 const val PAGE_CAP = 24    // other pages: 6 rows
 
-class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap, val group: String)
+@Immutable
+class AppInfo(val pkg: String, val label: String, val icon: ImageBitmap, val tile: ImageBitmap, val group: String)
+
+fun AppInfo.pick(glass: Boolean): ImageBitmap = if (glass) tile else icon
 
 fun groupOf(cat: Int): String = when (cat) {
     android.content.pm.ApplicationInfo.CATEGORY_SOCIAL -> "Social"
@@ -39,9 +49,11 @@ sealed class Item { abstract val key: String }
 data class AppItem(val pkg: String) : Item() {
     override val key: String get() = pkg
 }
+@Immutable
 data class FolderItem(val id: String, val name: String, val pkgs: List<String>) : Item() {
     override val key: String get() = "f:$id"
 }
+@Immutable
 data class Layout(val dock: List<Item>, val grid: List<Item>)
 
 // ---------- Icons: pre-masked to a squircle once, so no clipping at draw time ----------
@@ -56,21 +68,71 @@ private fun roundIcon(src: Bitmap, px: Int): Bitmap {
     return out
 }
 
+private val MONO = ColorMatrixColorFilter(ColorMatrix().apply {
+    setSaturation(0f)
+    postConcat(
+        ColorMatrix(
+            floatArrayOf(
+                1.15f, 0f, 0f, 0f, 55f,
+                0f, 1.15f, 0f, 0f, 55f,
+                0f, 0f, 1.15f, 0f, 55f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+})
+
+/** iOS-26/27 style "glass" icon: translucent tile + light monochrome glyph. */
+private fun glassTile(d: Drawable, px: Int): Bitmap {
+    val out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+    val c = Canvas(out)
+    val s = px.toFloat()
+    val r = s * 0.225f
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.shader = LinearGradient(0f, 0f, 0f, s, 0x70FFFFFF, 0x30FFFFFF, Shader.TileMode.CLAMP)
+    c.drawRoundRect(0f, 0f, s, s, r, r, p)
+    val q = Paint(Paint.ANTI_ALIAS_FLAG)
+    q.style = Paint.Style.STROKE
+    q.strokeWidth = s * 0.014f
+    q.color = 0x77FFFFFF
+    val h = q.strokeWidth / 2f
+    c.drawRoundRect(h, h, s - h, s - h, r, r, q)
+    if (d is AdaptiveIconDrawable) {
+        val fg: Drawable = d.foreground ?: d
+        val gs = (s * 0.99f).toInt()
+        val off = ((s - gs) / 2f).toInt()
+        fg.setBounds(off, off, off + gs, off + gs)
+        fg.colorFilter = MONO
+        fg.draw(c)
+    } else {
+        val gs = (s * 0.62f).toInt().coerceAtLeast(8)
+        val off = ((s - gs) / 2f).toInt()
+        val tmp = roundIcon(d.toBitmap(gs, gs), gs)
+        val pp = Paint(Paint.ANTI_ALIAS_FLAG)
+        pp.colorFilter = MONO
+        c.drawBitmap(tmp, off.toFloat(), off.toFloat(), pp)
+    }
+    return out
+}
+
 fun loadApps(ctx: Context): List<AppInfo> {
     val pm = ctx.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val px = (ctx.resources.displayMetrics.density * 56).toInt().coerceIn(72, 132)
+    val px = (ctx.resources.displayMetrics.density * 60).toInt().coerceIn(72, 120)
     return pm.queryIntentActivities(intent, 0)
         .filter { it.activityInfo.packageName != ctx.packageName }
         .distinctBy { it.activityInfo.packageName }
         .mapNotNull {
             // One broken icon must never crash the whole launcher
             try {
-                val raw = it.loadIcon(pm).toBitmap(px, px)
+                val d = it.loadIcon(pm)
+                val original = roundIcon(d.toBitmap(px, px), px)
+                val tile = try { glassTile(d, px) } catch (e: Throwable) { original }
                 AppInfo(
                     it.activityInfo.packageName,
                     it.loadLabel(pm).toString(),
-                    roundIcon(raw, px).asImageBitmap(),
+                    original.asImageBitmap(),
+                    tile.asImageBitmap(),
                     groupOf(it.activityInfo.applicationInfo.category)
                 )
             } catch (e: Throwable) {
@@ -114,6 +176,7 @@ object Prefs {
         if (d == null || g == null) return null
         return Layout(dec(d), dec(g))
     }
+    fun clearLayout(c: Context) { sp(c).edit().remove("dock").remove("grid").apply() }
     fun lite(c: Context): Boolean = sp(c).getBoolean("lite", defaultLite(c))
     fun setLite(c: Context, v: Boolean) { sp(c).edit().putBoolean("lite", v).apply() }
 }
@@ -232,13 +295,14 @@ fun Layout.rename(key: String, name: String): Layout {
     return Layout(fix(dock), fix(grid))
 }
 
-fun paginate(list: List<Item>): List<List<Item>> {
+fun paginate(list: List<Item>, firstCap: Int): List<List<Item>> {
     val out = mutableListOf<List<Item>>()
     var i = 0
-    var cap = FIRST_CAP
+    var cap = firstCap.coerceAtLeast(4)
     while (i < list.size) {
         out += list.subList(i, minOf(i + cap, list.size))
-        i += cap; cap = PAGE_CAP
+        i += cap
+        cap = PAGE_CAP
     }
     if (out.isEmpty()) out += emptyList<Item>()
     return out

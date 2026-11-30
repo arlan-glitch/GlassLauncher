@@ -6,7 +6,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animate
@@ -22,34 +27,36 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -59,49 +66,24 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
-import java.util.Locale
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val ICON = 56.dp
 private val ScrimBrush = Brush.verticalGradient(
-    listOf(Color.Black.copy(.28f), Color.Transparent, Color.Transparent, Color.Black.copy(.38f))
+    listOf(Color.Black.copy(.25f), Color.Transparent, Color.Transparent, Color.Black.copy(.30f))
 )
 private val LabelStyle = TextStyle(
     color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
     shadow = Shadow(Color.Black.copy(.55f), Offset(0f, 1.5f), 4f)
 )
-private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
-
-/**
- * iOS 27-style glass, drawn once and cached: soft vertical fill + hairline edge.
- * No blur, no layers, no motion-reactive highlight -> cheap on low-end GPUs.
- */
-fun Modifier.glass(radius: Dp, a: Float = 0.18f): Modifier = this.drawWithCache {
-    val r = CornerRadius(radius.toPx())
-    val fill = Brush.verticalGradient(
-        listOf(Color.White.copy(a + .12f), Color.White.copy((a - .05f).coerceAtLeast(.02f)))
-    )
-    val edge = Brush.verticalGradient(
-        listOf(Color.White.copy(.60f), Color.White.copy(.10f), Color.White.copy(.30f))
-    )
-    val sw = 0.7.dp.toPx()
-    onDrawBehind {
-        drawRoundRect(brush = fill, cornerRadius = r)
-        drawRoundRect(
-            brush = edge, topLeft = Offset(sw / 2, sw / 2),
-            size = Size(size.width - sw, size.height - sw), cornerRadius = r, style = Stroke(sw)
-        )
-    }
-}
 
 class UiState {
     var editing by mutableStateOf(false)
@@ -109,6 +91,8 @@ class UiState {
     var dragPos by mutableStateOf(Offset.Zero)
     var openFolder by mutableStateOf<String?>(null)
     var drawerP by mutableFloatStateOf(0f)
+    var menuOpen by mutableStateOf(false)
+    var settingsOpen by mutableStateOf(false)
     val cells = HashMap<String, Rect>()
 }
 
@@ -133,25 +117,22 @@ fun rememberJiggle(active: Boolean): State<Float> {
 }
 
 @Composable
-fun rememberNow(): LocalDateTime {
-    var now by remember { mutableStateOf(LocalDateTime.now()) }
-    LaunchedEffect(Unit) { while (true) { now = LocalDateTime.now(); delay(30_000) } }
-    return now
-}
-
-@Composable
-fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
+fun LauncherApp(homeSignal: Int) {
     val ctx = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val settings = remember { Settings(ctx) }
     val ui = remember { UiState() }
     val model = remember { HomeModel() }
     var apps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
     val byPkg = remember(apps) { apps.associateBy { it.pkg } }
-    var lite by remember { mutableStateOf(Prefs.lite(ctx)) }
     var tick by remember { mutableIntStateOf(0) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    var wall by remember { mutableStateOf<Bitmap?>(null) }
+    var env by remember { mutableStateOf(GlassEnv(null, null, 1f, 1f)) }
+    var weather by remember { mutableStateOf(loadCachedWeather(ctx)) }
 
-    // Reload when apps are installed / removed
+    // ---- data loading ----
     DisposableEffect(Unit) {
         val r = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, i: Intent?) { tick++ }
@@ -178,33 +159,72 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
         }
     }
     LaunchedEffect(model.layout) { if (apps.isNotEmpty()) Prefs.save(ctx, model.layout) }
+    LaunchedEffect(Unit) {
+        val cached = loadCachedWeather(ctx)
+        if (cached == null || System.currentTimeMillis() - cached.time > 30 * 60 * 1000L) {
+            val w = withContext(Dispatchers.IO) { fetchWeather() }
+            if (w != null) { weather = w; saveWeather(ctx, w) }
+        }
+    }
 
-    val pages = remember(model.layout.grid) { paginate(model.layout.grid) }
+    // ---- wallpaper + frosted picture ----
+    LaunchedEffect(rootSize, settings.wallVer.value) {
+        if (rootSize.width > 0 && rootSize.height > 0) {
+            wall = withContext(Dispatchers.IO) {
+                loadWallpaperFile(ctx, rootSize.width, rootSize.height)
+                    ?: makeDefaultWallpaper(rootSize.width, rootSize.height)
+            }
+        }
+    }
+    val blurRadius = 1 + (settings.blur.value * 5f).toInt()
+    LaunchedEffect(wall, blurRadius) {
+        val w0 = wall
+        if (w0 != null) {
+            val bl = withContext(Dispatchers.IO) { makeBlur(w0, blurRadius) }
+            env = GlassEnv(bl, bl.asImageBitmap(), rootSize.width.toFloat(), rootSize.height.toFloat())
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { saveWallpaper(ctx, uri) }
+                if (ok) settings.wallVer.value = settings.wallVer.value + 1
+            }
+        }
+    }
+
+    // ---- pages ----
+    val firstCap = (6 - settings.widgetRows()) * 4
+    val pages = remember(model.layout.grid, firstCap) { paginate(model.layout.grid, firstCap) }
     val pager = rememberPagerState { pages.size + 1 }
-    val jiggle = rememberJiggle(ui.editing)
+    val jiggle = rememberJiggle(ui.editing && settings.animations.value > 0)
     val drawerVisible by remember { derivedStateOf { ui.drawerP > 0.001f } }
 
     fun animateDrawer(to: Float) {
-        scope.launch { animate(ui.drawerP, to, animationSpec = tween(200)) { v, _ -> ui.drawerP = v } }
+        val mode = settings.animations.value
+        if (mode == 0) { ui.drawerP = to; return }
+        scope.launch {
+            animate(ui.drawerP, to, animationSpec = tween(if (mode == 1) 120 else 220)) { v, _ -> ui.drawerP = v }
+        }
     }
 
     LaunchedEffect(homeSignal) {
         if (homeSignal > 0) {
             ui.editing = false; ui.dragKey = null; ui.openFolder = null
+            ui.menuOpen = false; ui.settingsOpen = false
             animateDrawer(0f)
             pager.animateScrollToPage(0)
         }
     }
-    BackHandler(enabled = ui.editing || ui.openFolder != null || drawerVisible) {
+    BackHandler(enabled = ui.editing || ui.openFolder != null || drawerVisible || ui.menuOpen || ui.settingsOpen) {
         when {
+            ui.settingsOpen -> { ui.settingsOpen = false }
+            ui.menuOpen -> { ui.menuOpen = false }
             ui.openFolder != null -> { ui.openFolder = null }
             drawerVisible -> { animateDrawer(0f) }
             else -> { ui.editing = false }
         }
     }
-
-    val wantBlur = !lite && (drawerVisible || ui.openFolder != null)
-    LaunchedEffect(wantBlur) { onBlur(wantBlur) }
 
     // Page flip while dragging an icon to the screen edge
     val screenW = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
@@ -243,146 +263,236 @@ fun LauncherApp(homeSignal: Int, onBlur: (Boolean) -> Unit) {
             is FolderItem -> { ui.openFolder = item.key }
         }
     }
-    val dragHalf = with(density) { (ICON / 2).toPx() }
+    val iconDp = settings.iconSize.value.dp
+    val dragHalf = with(density) { (iconDp / 2).toPx() }
 
-    Box(
-        Modifier.fillMaxSize().background(ScrimBrush).pointerInput(Unit) {
-            detectDragGesturesAfterLongPress(
-                onDragStart = { off ->
-                    if (ui.openFolder == null && ui.drawerP < 0.02f) {
-                        var hit: String? = null
-                        for ((k, r) in ui.cells) if (r.contains(off)) { hit = k; break }
-                        ui.editing = true
-                        if (hit != null) { ui.dragKey = hit; ui.dragPos = off }
-                    }
-                },
-                onDrag = { change, amount ->
-                    if (ui.dragKey != null) { change.consume(); ui.dragPos = ui.dragPos + amount }
-                },
-                onDragEnd = { finishDrag() },
-                onDragCancel = { ui.dragKey = null }
-            )
-        }
-    ) {
-        Column(
-            Modifier.fillMaxSize()
-                .windowInsetsPadding(WindowInsets.systemBars)
+    CompositionLocalProvider(LocalSettings provides settings, LocalGlass provides env) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black)
+                .onSizeChanged { rootSize = it }
+                .pointerInput(Unit) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { off ->
+                            if (ui.openFolder == null && ui.drawerP < 0.02f && !ui.settingsOpen && !ui.menuOpen) {
+                                var hit: String? = null
+                                for ((k, r) in ui.cells) if (r.contains(off)) { hit = k; break }
+                                if (hit != null) {
+                                    ui.editing = true; ui.dragKey = hit; ui.dragPos = off
+                                } else if (!ui.editing) {
+                                    ui.menuOpen = true
+                                }
+                            }
+                        },
+                        onDrag = { change, amount ->
+                            if (ui.dragKey != null) { change.consume(); ui.dragPos = ui.dragPos + amount }
+                        },
+                        onDragEnd = { finishDrag() },
+                        onDragCancel = { ui.dragKey = null }
+                    )
+                }
         ) {
-            // ---- Home pages (swipe up anywhere here -> app drawer) ----
+            // ---- wallpaper ----
+            val wallImg: ImageBitmap? = remember(wall) { wall?.asImageBitmap() }
+            if (wallImg != null) {
+                Image(
+                    bitmap = wallImg, contentDescription = null, contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
             Box(
-                Modifier.weight(1f).pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragEnd = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
-                        onDragCancel = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
-                        onVerticalDrag = { change, dy ->
-                            if (!ui.editing && ui.dragKey == null) {
-                                change.consume()
-                                ui.drawerP = (ui.drawerP - dy / (size.height * 0.7f)).coerceIn(0f, 1f)
+                Modifier.fillMaxSize().background(ScrimBrush)
+                    .drawBehind { drawRect(Color.Black.copy(alpha = settings.dim.value)) }
+            )
+
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
+                // ---- Home pages (swipe up anywhere here -> app list) ----
+                Box(
+                    Modifier.weight(1f).pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onDragEnd = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
+                            onDragCancel = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
+                            onVerticalDrag = { change, dy ->
+                                if (!ui.editing && ui.dragKey == null && !ui.menuOpen) {
+                                    change.consume()
+                                    ui.drawerP = (ui.drawerP - dy / (size.height * 0.7f)).coerceIn(0f, 1f)
+                                }
+                            }
+                        )
+                    }
+                ) {
+                    HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = ui.dragKey == null) { p ->
+                        if (p < pages.size) HomePage(p, pages[p], byPkg, ui, jiggle, weather, onTap)
+                        else AppLibrary(apps) { launchApp(ctx, it) }
+                    }
+                }
+
+                // ---- Page dots ----
+                Row(
+                    Modifier.fillMaxWidth().height(16.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val total = pages.size + 1
+                    if (total > 1) repeat(total) {
+                        Box(
+                            Modifier.padding(horizontal = 3.dp).size(if (it == pager.currentPage) 7.dp else 6.dp)
+                                .clip(CircleShape).background(Color.White.copy(if (it == pager.currentPage) 1f else .4f))
+                        )
+                    }
+                }
+
+                // ---- Search pill + assistant button ----
+                if (settings.showSearch.value || settings.showAi.value) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (settings.showSearch.value) {
+                            Box(
+                                Modifier.width(128.dp).height(34.dp).frosted(17.dp)
+                                    .pointerInput(Unit) { detectTapGestures { animateDrawer(1f) } },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Search", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             }
                         }
-                    )
+                        if (settings.showAi.value) {
+                            Box(
+                                Modifier.size(34.dp).frosted(17.dp)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures {
+                                            try {
+                                                ctx.startActivity(
+                                                    Intent(Intent.ACTION_VOICE_COMMAND).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                )
+                                            } catch (e: Exception) {
+                                                animateDrawer(1f)
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("\u2726", color = Color.White, fontSize = 16.sp)
+                            }
+                        }
+                    }
                 }
-            ) {
-                HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = ui.dragKey == null) { p ->
-                    if (p < pages.size) HomePage(p, pages[p], byPkg, ui, jiggle, onTap)
-                    else AppLibrary(apps) { launchApp(ctx, it) }
+
+                // ---- Dock ----
+                Row(
+                    Modifier.padding(horizontal = 12.dp).padding(top = 4.dp, bottom = 8.dp).fillMaxWidth()
+                        .heightIn(min = iconDp + 30.dp).frosted(32.dp).padding(vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically
+                ) {
+                    model.layout.dock.forEach { item ->
+                        key(item.key) { ItemCell(item, byPkg, ui, jiggle, false, onTap) }
+                    }
                 }
             }
 
-            // ---- Page dots ----
-            Row(
-                Modifier.fillMaxWidth().height(20.dp),
-                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
-            ) {
-                val total = pages.size + 1
-                if (total > 1) repeat(total) {
+            // ---- App list ----
+            if (drawerVisible) {
+                AppDrawer(
+                    apps = apps, ui = ui,
+                    onLaunch = { launchApp(ctx, it); animateDrawer(0f) },
+                    onClose = { animateDrawer(0f) },
+                    onHandleDrag = { dy -> ui.drawerP = (ui.drawerP - dy / 1400f).coerceIn(0f, 1f) },
+                    onHandleRelease = { animateDrawer(if (ui.drawerP > 0.7f) 1f else 0f) },
+                    onWebSearch = { q ->
+                        try {
+                            val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            ctx.startActivity(i)
+                            animateDrawer(0f)
+                        } catch (e: Exception) {
+                        }
+                    }
+                )
+            }
+
+            // ---- Folder panel ----
+            val folder = ui.openFolder?.let { model.layout.find(it)?.third as? FolderItem }
+            if (folder != null) {
+                FolderPanel(
+                    folder, byPkg, settings.animations.value,
+                    onLaunch = { launchApp(ctx, it); ui.openFolder = null },
+                    onPullOut = {
+                        model.commit(model.layout.ungroup(folder.key, it))
+                        if (folder.pkgs.size <= 2) ui.openFolder = null
+                    },
+                    onClose = { name ->
+                        if (name != folder.name) model.commit(model.layout.rename(folder.key, name))
+                        ui.openFolder = null
+                    }
+                )
+            }
+
+            // ---- Edit bar ----
+            if (ui.editing) {
+                Row(
+                    Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(top = 8.dp, start = 12.dp, end = 12.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlassPill("Undo", model.undoStack.isNotEmpty()) { model.undo() }
+                    GlassPill("Redo", model.redoStack.isNotEmpty()) { model.redo() }
+                    Spacer(Modifier.weight(1f))
+                    GlassPill("Done") { ui.editing = false; ui.dragKey = null }
+                }
+            }
+
+            // ---- Long-press menu ----
+            if (ui.menuOpen) {
+                Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { ui.menuOpen = false } }) {
+                    Row(
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = 200.dp)
+                            .frosted(26.dp).padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        MenuButton("Edit") { ui.menuOpen = false; ui.editing = true }
+                        MenuButton("Wallpaper") { ui.menuOpen = false; pick.launch("image/*") }
+                        MenuButton("Settings") { ui.menuOpen = false; ui.settingsOpen = true }
+                    }
+                }
+            }
+
+            // ---- Icon being dragged ----
+            val dk = ui.dragKey
+            if (dk != null) {
+                val dragged = model.layout.find(dk)?.third
+                if (dragged != null) {
                     Box(
-                        Modifier.padding(horizontal = 3.dp).size(if (it == pager.currentPage) 7.dp else 6.dp)
-                            .clip(CircleShape).background(Color.White.copy(if (it == pager.currentPage) 1f else .4f))
-                    )
+                        Modifier
+                            .offset { IntOffset((ui.dragPos.x - dragHalf).roundToInt(), (ui.dragPos.y - dragHalf).roundToInt()) }
+                            .graphicsLayer { scaleX = 1.15f; scaleY = 1.15f }
+                    ) { ItemVisual(dragged, byPkg, iconDp, settings.iconGlass.value) }
                 }
             }
 
-            // ---- Search pill (opens the app list) ----
-            Box(
-                Modifier.padding(horizontal = 64.dp, vertical = 4.dp).fillMaxWidth().height(36.dp)
-                    .glass(18.dp, .16f)
-                    .pointerInput(Unit) { detectTapGestures { animateDrawer(1f) } },
-                contentAlignment = Alignment.Center
-            ) {
-                Text("Search", color = Color.White.copy(.85f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            }
-
-            // ---- Dock ----
-            Row(
-                Modifier.padding(horizontal = 12.dp).padding(top = 6.dp, bottom = 8.dp).fillMaxWidth()
-                    .heightIn(min = 88.dp).glass(34.dp, .16f).padding(vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically
-            ) {
-                model.layout.dock.forEach { item ->
-                    key(item.key) { ItemCell(item, byPkg, ui, jiggle, false, onTap) }
-                }
-            }
-        }
-
-        // ---- App drawer ----
-        if (drawerVisible) {
-            AppDrawer(
-                apps = apps, ui = ui, lite = lite,
-                onLaunch = { launchApp(ctx, it); animateDrawer(0f) },
-                onClose = { animateDrawer(0f) },
-                onHandleDrag = { dy -> ui.drawerP = (ui.drawerP - dy / 1400f).coerceIn(0f, 1f) },
-                onHandleRelease = { animateDrawer(if (ui.drawerP > 0.7f) 1f else 0f) }
-            )
-        }
-
-        // ---- Folder panel ----
-        val folder = ui.openFolder?.let { model.layout.find(it)?.third as? FolderItem }
-        if (folder != null) {
-            FolderPanel(
-                folder, byPkg,
-                onLaunch = { launchApp(ctx, it); ui.openFolder = null },
-                onPullOut = {
-                    model.commit(model.layout.ungroup(folder.key, it))
-                    if (folder.pkgs.size <= 2) ui.openFolder = null
-                },
-                onClose = { name ->
-                    if (name != folder.name) model.commit(model.layout.rename(folder.key, name))
-                    ui.openFolder = null
-                }
-            )
-        }
-
-        // ---- Edit bar ----
-        if (ui.editing) {
-            Row(
-                Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(top = 8.dp, start = 12.dp, end = 12.dp).fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
-            ) {
-                GlassPill("Undo", model.undoStack.isNotEmpty()) { model.undo() }
-                GlassPill("Redo", model.redoStack.isNotEmpty()) { model.redo() }
-                GlassPill(if (lite) "Glass: Lite" else "Glass: Full") {
-                    lite = !lite; Prefs.setLite(ctx, lite)
-                }
-                Spacer(Modifier.weight(1f))
-                GlassPill("Done") { ui.editing = false; ui.dragKey = null }
-            }
-        }
-
-        // ---- Icon being dragged ----
-        val dk = ui.dragKey
-        if (dk != null) {
-            val dragged = model.layout.find(dk)?.third
-            if (dragged != null) {
-                Box(
-                    Modifier
-                        .offset { IntOffset((ui.dragPos.x - dragHalf).roundToInt(), (ui.dragPos.y - dragHalf).roundToInt()) }
-                        .graphicsLayer { scaleX = 1.15f; scaleY = 1.15f }
-                ) { ItemVisual(dragged, byPkg, ICON) }
+            // ---- Settings (on top of everything) ----
+            if (ui.settingsOpen) {
+                SettingsScreen(
+                    st = settings,
+                    onClose = { ui.settingsOpen = false },
+                    onPickWallpaper = { pick.launch("image/*") },
+                    onResetWallpaper = {
+                        File(ctx.filesDir, "wallpaper.jpg").delete()
+                        settings.wallVer.value = settings.wallVer.value + 1
+                    },
+                    onResetLayout = { Prefs.clearLayout(ctx); tick++ }
+                )
             }
         }
     }
+}
+
+@Composable
+fun MenuButton(text: String, onClick: () -> Unit) {
+    Text(
+        text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.pointerInput(Unit) { detectTapGestures { onClick() } }
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    )
 }
 
 @Composable
@@ -398,13 +508,25 @@ fun GlassPill(text: String, enabled: Boolean = true, onClick: () -> Unit) {
 @Composable
 fun HomePage(
     page: Int, items: List<Item>, apps: Map<String, AppInfo>, ui: UiState,
-    jiggle: State<Float>, onTap: (Item) -> Unit
+    jiggle: State<Float>, weather: Weather?, onTap: (Item) -> Unit
 ) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        if (page == 0) {
-            ClockWidget(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(116.dp))
+    val st = LocalSettings.current
+    val showTop = page == 0 && (st.wWeather.value || st.wBattery.value)
+    val showMedia = page == 0 && st.wMedia.value
+    val rows = if (page == 0) 6 - st.widgetRows() else 6
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        if (showTop) {
+            Row(
+                Modifier.fillMaxWidth().weight(2f).padding(vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (st.wWeather.value) WeatherWidget(weather, st.tempF.value, Modifier.weight(1f).fillMaxHeight())
+                if (st.wBattery.value) BatteryWidget(Modifier.weight(1f).fillMaxHeight())
+            }
         }
-        val rows = if (page == 0) 4 else 6
+        if (showMedia) {
+            MediaWidget(Modifier.fillMaxWidth().weight(0.8f).padding(vertical = 5.dp))
+        }
         for (r in 0 until rows) {
             Row(Modifier.fillMaxWidth().weight(1f)) {
                 for (c in 0 until 4) {
@@ -419,50 +541,29 @@ fun HomePage(
 }
 
 @Composable
-fun ClockWidget(modifier: Modifier) {
-    val now = rememberNow()
-    val day = remember(now.toLocalDate()) {
-        now.format(DateTimeFormatter.ofPattern("EEEE", Locale.getDefault())).uppercase()
-    }
-    val month = remember(now.toLocalDate()) {
-        now.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
-    }
-    Row(
-        modifier.glass(26.dp, .16f).padding(horizontal = 18.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(verticalArrangement = Arrangement.Center) {
-            Text(day, color = Color(0xFFFF6B6B), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            Text(now.dayOfMonth.toString(), color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.Light)
-            Text(month, color = Color.White.copy(.85f), fontSize = 12.sp)
-        }
-        Text(now.format(TIME_FMT), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Thin)
-    }
-}
-
-@Composable
-fun ItemVisual(item: Item, apps: Map<String, AppInfo>, size: Dp) {
+fun ItemVisual(item: Item, apps: Map<String, AppInfo>, size: Dp, glass: Boolean) {
     when (item) {
         is AppItem -> {
             val a = apps[item.pkg]
-            if (a != null) Image(bitmap = a.icon, contentDescription = null, modifier = Modifier.size(size))
+            if (a != null) Image(bitmap = a.pick(glass), contentDescription = null, modifier = Modifier.size(size))
         }
-        is FolderItem -> FolderIcon(item, apps, size)
+        is FolderItem -> FolderIcon(item, apps, size, glass)
     }
 }
 
 @Composable
-fun FolderIcon(f: FolderItem, apps: Map<String, AppInfo>, size: Dp) {
+fun FolderIcon(f: FolderItem, apps: Map<String, AppInfo>, size: Dp, glass: Boolean) {
+    val mini = (size - 14.dp) / 3
     Column(
-        Modifier.size(size).glass(16.dp, .20f).padding(5.dp),
+        Modifier.size(size).glass(size * 0.225f, .20f).padding(5.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         f.pkgs.take(9).chunked(3).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 row.forEach { p ->
                     val a = apps[p]
-                    if (a != null) Image(bitmap = a.icon, contentDescription = null, modifier = Modifier.size(14.dp))
-                    else Spacer(Modifier.size(14.dp))
+                    if (a != null) Image(bitmap = a.pick(glass), contentDescription = null, modifier = Modifier.size(mini))
+                    else Spacer(Modifier.size(mini))
                 }
             }
         }
@@ -474,7 +575,9 @@ fun ItemCell(
     item: Item, apps: Map<String, AppInfo>, ui: UiState, jiggle: State<Float>,
     showLabel: Boolean, onTap: (Item) -> Unit
 ) {
+    val st = LocalSettings.current
     val key = item.key
+    val iconDp = st.iconSize.value.dp
     DisposableEffect(key) { onDispose { ui.cells.remove(key) } }
     Column(
         Modifier
@@ -487,15 +590,15 @@ fun ItemCell(
             .pointerInput(key) { detectTapGestures(onTap = { if (!ui.editing) onTap(item) }) },
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        ItemVisual(item, apps, ICON)
-        if (showLabel) {
+        ItemVisual(item, apps, iconDp, st.iconGlass.value)
+        if (showLabel && st.labels.value) {
             val label = when (item) {
                 is AppItem -> apps[item.pkg]?.label ?: ""
                 is FolderItem -> item.name
             }
             Text(
                 label, style = LabelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp).width(ICON + 14.dp)
+                modifier = Modifier.padding(top = 4.dp).width(iconDp + 14.dp)
             )
         }
     }
@@ -503,17 +606,23 @@ fun ItemCell(
 
 @Composable
 fun FolderPanel(
-    folder: FolderItem, apps: Map<String, AppInfo>,
+    folder: FolderItem, apps: Map<String, AppInfo>, anim: Int,
     onLaunch: (String) -> Unit, onPullOut: (String) -> Unit, onClose: (String) -> Unit
 ) {
+    val st = LocalSettings.current
+    val iconDp = st.iconSize.value.dp
     var name by remember(folder.id) { mutableStateOf(folder.name) }
+    val appear = remember { Animatable(if (anim == 2) 0f else 1f) }
+    LaunchedEffect(Unit) { if (anim == 2) appear.animateTo(1f, tween(170)) }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(.38f))
             .pointerInput(name) { detectTapGestures { onClose(name) } },
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.padding(horizontal = 26.dp).fillMaxWidth().glass(32.dp, .22f)
+            Modifier.padding(horizontal = 26.dp).fillMaxWidth()
+                .graphicsLayer { val s = 0.9f + 0.1f * appear.value; scaleX = s; scaleY = s }
+                .frosted(32.dp)
                 .pointerInput(Unit) { detectTapGestures { } }
                 .padding(18.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -535,9 +644,9 @@ fun FolderPanel(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             if (a != null) {
-                                Image(bitmap = a.icon, contentDescription = null, modifier = Modifier.size(ICON))
+                                Image(bitmap = a.pick(st.iconGlass.value), contentDescription = null, modifier = Modifier.size(iconDp))
                                 Text(a.label, style = LabelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 4.dp).width(ICON + 14.dp))
+                                    modifier = Modifier.padding(top = 4.dp).width(iconDp + 14.dp))
                             }
                         }
                     }
@@ -552,10 +661,12 @@ fun FolderPanel(
 
 @Composable
 fun AppDrawer(
-    apps: List<AppInfo>, ui: UiState, lite: Boolean,
+    apps: List<AppInfo>, ui: UiState,
     onLaunch: (String) -> Unit, onClose: () -> Unit,
-    onHandleDrag: (Float) -> Unit, onHandleRelease: () -> Unit
+    onHandleDrag: (Float) -> Unit, onHandleRelease: () -> Unit, onWebSearch: (String) -> Unit
 ) {
+    val st = LocalSettings.current
+    val iconDp = st.iconSize.value.dp
     var q by remember { mutableStateOf("") }
     val list = remember(q, apps) {
         if (q.isBlank()) apps else apps.filter { it.label.contains(q.trim(), ignoreCase = true) }
@@ -575,10 +686,10 @@ fun AppDrawer(
     Box(
         Modifier.fillMaxSize()
             .graphicsLayer { translationY = (1f - ui.drawerP) * size.height }
-            .background(Color.Black.copy(if (lite) .74f else .42f))
-            .windowInsetsPadding(WindowInsets.systemBars)
+            .pointerInput(Unit) { detectTapGestures { } }
     ) {
-        Column(Modifier.fillMaxSize()) {
+        FrostedBackdrop(Modifier.fillMaxSize(), 0.5f)
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
             Box(
                 Modifier.fillMaxWidth().height(30.dp)
                     .pointerInput(Unit) {
@@ -593,7 +704,7 @@ fun AppDrawer(
                 Box(Modifier.size(width = 38.dp, height = 4.dp).clip(CircleShape).background(Color.White.copy(.5f)))
             }
             Box(
-                Modifier.padding(horizontal = 16.dp).fillMaxWidth().glass(16.dp, .20f)
+                Modifier.padding(horizontal = 16.dp).fillMaxWidth().glass(18.dp, .18f)
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 if (q.isEmpty()) Text("Search apps", color = Color.White.copy(.65f), fontSize = 15.sp)
@@ -617,9 +728,20 @@ fun AppDrawer(
                             },
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Image(bitmap = app.icon, contentDescription = null, modifier = Modifier.size(ICON))
+                            Image(bitmap = app.pick(st.iconGlass.value), contentDescription = null, modifier = Modifier.size(iconDp))
                             Text(app.label, style = LabelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 4.dp).width(ICON + 14.dp))
+                                modifier = Modifier.padding(top = 4.dp).width(iconDp + 14.dp))
+                        }
+                    }
+                    if (q.isNotBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Text(
+                                "Search the web for \"" + q.trim() + "\"", color = Color.White, fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp).glass(16.dp, .16f)
+                                    .pointerInput(q) { detectTapGestures { onWebSearch(q.trim()) } }
+                                    .padding(vertical = 14.dp)
+                            )
                         }
                     }
                 }
@@ -651,9 +773,9 @@ fun AppDrawer(
     }
 }
 
-
 @Composable
 fun AppLibrary(apps: List<AppInfo>, onLaunch: (String) -> Unit) {
+    val st = LocalSettings.current
     val groups = remember(apps) { apps.groupBy { it.group }.toList().sortedBy { it.first } }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
@@ -672,7 +794,7 @@ fun AppLibrary(apps: List<AppInfo>, onLaunch: (String) -> Unit) {
                 Modifier.fillMaxWidth().padding(bottom = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                pair.forEach { g -> LibraryFolder(g.first, g.second, onLaunch, Modifier.weight(1f)) }
+                pair.forEach { g -> LibraryFolder(g.first, g.second, st.iconGlass.value, onLaunch, Modifier.weight(1f)) }
                 if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
@@ -680,17 +802,17 @@ fun AppLibrary(apps: List<AppInfo>, onLaunch: (String) -> Unit) {
 }
 
 @Composable
-fun LibraryFolder(name: String, list: List<AppInfo>, onLaunch: (String) -> Unit, modifier: Modifier) {
+fun LibraryFolder(name: String, list: List<AppInfo>, glass: Boolean, onLaunch: (String) -> Unit, modifier: Modifier) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
-            Modifier.fillMaxWidth().glass(28.dp, .18f).padding(12.dp),
+            Modifier.fillMaxWidth().frosted(28.dp).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             list.take(4).chunked(2).forEach { r ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     r.forEach { a ->
                         Image(
-                            bitmap = a.icon, contentDescription = null,
+                            bitmap = a.pick(glass), contentDescription = null,
                             modifier = Modifier.weight(1f).aspectRatio(1f)
                                 .pointerInput(a.pkg) { detectTapGestures { onLaunch(a.pkg) } }
                         )

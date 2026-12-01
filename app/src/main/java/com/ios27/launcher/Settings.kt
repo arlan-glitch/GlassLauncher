@@ -17,6 +17,16 @@ class FloatPref(private val sp: SharedPreferences, private val key: String, def:
         }
 }
 
+class StrPref(private val sp: SharedPreferences, private val key: String, def: String) {
+    private val st = mutableStateOf(sp.getString(key, def) ?: def)
+    var value: String
+        get() = st.value
+        set(v) {
+            st.value = v
+            sp.edit().putString(key, v).apply()
+        }
+}
+
 class IntPref(private val sp: SharedPreferences, private val key: String, def: Int) {
     private val st = mutableIntStateOf(sp.getInt(key, def))
     var value: Int
@@ -64,9 +74,18 @@ class Settings(ctx: Context) {
     val wMedia = BoolPref(sp, "wMedia", true)
     val tempF = BoolPref(sp, "tempF", false)
 
+    val dockFlow = BoolPref(sp, "dockFlow", false)    // does the dock glass flow with the swipe?
+    val weatherCity = StrPref(sp, "weatherCity", "")
+
     // Wallpaper
+    val wallBlur = FloatPref(sp, "wallBlur", 0f)
     val dim = FloatPref(sp, "dim", 0.12f)
     val wallVer = IntPref(sp, "wallVer", 0)
+
+    // App open / close animation
+    val openStyle = IntPref(sp, "openStyle", 1)        // 0 zoom from icon (system), 1 smooth fade-zoom (exact speed)
+    val openSpeed = FloatPref(sp, "openSpeed", 1f)     // 0.5x .. 2x
+    val closeSpeed = FloatPref(sp, "closeSpeed", 1f)
 
     // Performance: 0 off, 1 reduced, 2 full
     val animations = IntPref(sp, "animations", if (autoLow) 1 else 2)

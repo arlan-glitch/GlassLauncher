@@ -199,11 +199,13 @@ fun Modifier.glass(radius: Dp, a: Float = 0.18f): Modifier = this.drawWithCache 
  * Liquid glass.
  *  Low    : frosted picture (pre-blurred wallpaper sampled at this position) + tint + rim. Lightest.
  *  Medium : + lens (the glass magnifies what is behind it) that flows with the pager swipe, depth, highlight.
- *  High   : + stronger edge refraction ring, colour-split rim and sheen.
+ *  High   : + smooth edge refraction (magnification grows gradually toward the rim - no visible seam),
+ *           colour-split rim and sheen.
+ * [follow] = false keeps the glass still while you swipe (used for the dock).
  * Brushes are cached; only a few numbers change per frame.
  */
 @Composable
-fun Modifier.frosted(radius: Dp): Modifier {
+fun Modifier.frosted(radius: Dp, follow: Boolean = true): Modifier {
     val st = LocalSettings.current
     val env = LocalGlass.current
     val scroll = LocalScroll.current
@@ -214,18 +216,31 @@ fun Modifier.frosted(radius: Dp): Modifier {
             val r = radius.toPx()
             val corner = CornerRadius(r)
             val bmp = env.blur
+            val high = st.level() >= 3
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             paint.isFilterBitmap = true
             val shader = if (bmp != null) BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) else null
             if (shader != null) paint.shader = shader
-            // second sampler for the refracting edge ring (High)
-            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            ringPaint.isFilterBitmap = true
-            ringPaint.style = Paint.Style.STROKE
-            val ringW = minOf(radius.toPx() * 0.55f, 16.dp.toPx())
-            ringPaint.strokeWidth = ringW
-            val shader2 = if (bmp != null) BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) else null
-            if (shader2 != null) ringPaint.shader = shader2
+
+            // Edge refraction = nested strokes; each narrower one is magnified a bit more, so the
+            // magnification rises smoothly toward the rim (a single hard ring looked like a separate frame).
+            val rings = 8
+            val ringW = minOf(r * 0.9f, 20.dp.toPx())
+            val ringPaints = ArrayList<Paint>()
+            val ringShaders = ArrayList<BitmapShader>()
+            if (high && bmp != null) {
+                for (i in 0 until rings) {
+                    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                    p.isFilterBitmap = true
+                    p.style = Paint.Style.STROKE
+                    p.strokeWidth = ringW * (rings - i) / rings
+                    p.alpha = 170   // overlapping soft rings blend into each other: no visible seam
+                    val sh = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    p.shader = sh
+                    ringPaints.add(p)
+                    ringShaders.add(sh)
+                }
+            }
             val m = Matrix()
             val sw = 0.8.dp.toPx()
             val depthBrush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black))
@@ -249,7 +264,7 @@ fun Modifier.frosted(radius: Dp): Modifier {
                     val cx = pos.value.x + size.width / 2f
                     val cy = pos.value.y + size.height / 2f
                     // lens: magnify around the centre, plus a sideways flow while the pager moves
-                    val flow = if (lvl >= 2) scroll.x else 0f
+                    val flow = if (lvl >= 2 && follow) scroll.x else 0f
                     val lens = if (lvl >= 2) st.lens.value else 0f
                     val z = 1f + 0.10f * lens + 0.35f * lens * abs(flow)
                     val shiftX = -flow * env.w * 0.30f * lens
@@ -259,15 +274,19 @@ fun Modifier.frosted(radius: Dp): Modifier {
                     drawIntoCanvas { c ->
                         c.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, r, r, paint)
                     }
-                    if (lvl >= 3 && shader2 != null) {
-                        // edge refraction: the outer ring samples a much stronger zoom
-                        val z2 = z * (1.25f + 0.5f * lens)
-                        m.setScale(z2 * sx, z2 * sy)
-                        m.postTranslate(cx * (1f - z2) - z2 * shiftX - pos.value.x, cy * (1f - z2) - pos.value.y)
-                        shader2.setLocalMatrix(m)
-                        val h = ringW / 2f
-                        drawIntoCanvas { c ->
-                            c.nativeCanvas.drawRoundRect(h, h, size.width - h, size.height - h, r - h, r - h, ringPaint)
+                    if (lvl >= 3 && ringPaints.size == rings) {
+                        val zEdge = z * (1.20f + 0.45f * lens)
+                        for (i in 0 until rings) {
+                            val t = (i + 1).toFloat() / rings
+                            val zi = z + (zEdge - z) * t * t
+                            m.setScale(zi * sx, zi * sy)
+                            m.postTranslate(cx * (1f - zi) - zi * shiftX - pos.value.x, cy * (1f - zi) - pos.value.y)
+                            ringShaders[i].setLocalMatrix(m)
+                            val h = ringPaints[i].strokeWidth / 2f
+                            val rr = (r - h).coerceAtLeast(0f)
+                            drawIntoCanvas { c ->
+                                c.nativeCanvas.drawRoundRect(h, h, size.width - h, size.height - h, rr, rr, ringPaints[i])
+                            }
                         }
                     }
                 }

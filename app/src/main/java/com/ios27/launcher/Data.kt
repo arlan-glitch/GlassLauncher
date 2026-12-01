@@ -191,6 +191,13 @@ object Prefs {
         val w = s.getString("widgets", null)
         return Layout(dec(d), dec(g), if (w == null) defaultWidgets() else decW(w))
     }
+    fun recents(c: Context): List<String> =
+        (sp(c).getString("recents", "") ?: "").split(",").filter { it.isNotEmpty() }
+    fun pushRecent(c: Context, pkg: String): List<String> {
+        val l = (listOf(pkg) + recents(c).filter { it != pkg }).take(8)
+        sp(c).edit().putString("recents", l.joinToString(",")).apply()
+        return l
+    }
     fun clearLayout(c: Context) { sp(c).edit().remove("dock").remove("grid").remove("widgets").apply() }
     fun lite(c: Context): Boolean = sp(c).getBoolean("lite", defaultLite(c))
     fun setLite(c: Context, v: Boolean) { sp(c).edit().putBoolean("lite", v).apply() }

@@ -3,6 +3,7 @@
 package com.ios27.launcher
 
 import android.app.Activity
+import android.app.ActivityOptions
 import android.appwidget.AppWidgetProviderInfo
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,11 +30,9 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items as listItems
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -45,6 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -62,6 +65,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -97,15 +102,34 @@ class UiState {
     var menuOpen by mutableStateOf(false)
     var settingsOpen by mutableStateOf(false)
     var pickerOpen by mutableStateOf(false)
+    var openP by mutableFloatStateOf(0f)     // 0 = home, 1 = an app is open (home zooms back / returns)
     val cells = HashMap<String, Rect>()
     val widgetCells = HashMap<String, Rect>()
 }
 
-fun launchApp(ctx: Context, pkg: String) {
+private val ENTER_ANIMS = intArrayOf(
+    R.anim.app_open_enter_0, R.anim.app_open_enter_1, R.anim.app_open_enter_2,
+    R.anim.app_open_enter_3, R.anim.app_open_enter_4
+)
+private val EXIT_ANIMS = intArrayOf(
+    R.anim.app_open_exit_0, R.anim.app_open_exit_1, R.anim.app_open_exit_2,
+    R.anim.app_open_exit_3, R.anim.app_open_exit_4
+)
+
+/** 0 = slowest ... 4 = fastest (the XML animations have fixed durations, so we pick the closest one). */
+private fun speedIndex(speed: Float): Int = when {
+    speed < 0.65f -> 0
+    speed < 0.9f -> 1
+    speed < 1.25f -> 2
+    speed < 1.7f -> 3
+    else -> 4
+}
+
+fun launchApp(ctx: Context, pkg: String, opts: Bundle? = null) {
     try {
         ctx.packageManager.getLaunchIntentForPackage(pkg)?.let {
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ctx.startActivity(it)
+            if (opts != null) ctx.startActivity(it, opts) else ctx.startActivity(it)
         }
     } catch (e: Exception) {
         // app disabled / removed: ignore instead of crashing the launcher
@@ -122,8 +146,9 @@ fun rememberJiggle(active: Boolean): State<Float> {
 }
 
 @Composable
-fun LauncherApp(homeSignal: Int) {
+fun LauncherApp(homeSignal: Int, resumeSignal: Int, pauseSignal: Int) {
     val ctx = LocalContext.current
+    val view = LocalView.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val settings = remember { Settings(ctx) }
@@ -136,6 +161,13 @@ fun LauncherApp(homeSignal: Int) {
     var wall by remember { mutableStateOf<Bitmap?>(null) }
     var env by remember { mutableStateOf(GlassEnv(null, null, 1f, 1f)) }
     var weather by remember { mutableStateOf(loadCachedWeather(ctx)) }
+    var wallBlurImg by remember { mutableStateOf<ImageBitmap?>(null) }
+    var recents by remember { mutableStateOf(Prefs.recents(ctx)) }
+    val pauseNow by rememberUpdatedState(pauseSignal)
+
+    // Back on the home screen does nothing. If the home activity finished, Android would restart "home"
+    // and could land on the other launcher. (Registered first = lowest priority; the handlers below win.)
+    BackHandler(enabled = true) { }
 
     // ---- data loading ----
     DisposableEffect(Unit) {
@@ -164,11 +196,26 @@ fun LauncherApp(homeSignal: Int) {
         }
     }
     LaunchedEffect(model.layout) { if (apps.isNotEmpty()) Prefs.save(ctx, model.layout) }
-    LaunchedEffect(Unit) {
+    var weatherTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(weatherTick) {
         val cached = loadCachedWeather(ctx)
-        if (cached == null || System.currentTimeMillis() - cached.time > 30 * 60 * 1000L) {
-            val w = withContext(Dispatchers.IO) { fetchWeather() }
-            if (w != null) { weather = w; saveWeather(ctx, w) }
+        val stale = cached == null || System.currentTimeMillis() - cached.time > 30 * 60 * 1000L
+        if (stale || weatherTick > 0) {
+            var attempt = 0
+            while (attempt < 3) {
+                val w = withContext(Dispatchers.IO) { fetchWeather(settings.weatherCity.value.trim()) }
+                if (w != null) { weather = w; saveWeather(ctx, w); break }
+                attempt++
+                delay(4000L * attempt)
+            }
+        }
+    }
+    var cityInit by remember { mutableStateOf(settings.weatherCity.value) }
+    LaunchedEffect(settings.weatherCity.value) {
+        if (settings.weatherCity.value != cityInit) {
+            delay(1500)
+            cityInit = settings.weatherCity.value
+            weatherTick++
         }
     }
 
@@ -179,6 +226,13 @@ fun LauncherApp(homeSignal: Int) {
                 loadWallpaperFile(ctx, rootSize.width, rootSize.height)
                     ?: makeDefaultWallpaper(rootSize.width, rootSize.height)
             }
+        }
+    }
+    LaunchedEffect(wall) {
+        val w0 = wall
+        if (w0 != null) {
+            val b = withContext(Dispatchers.IO) { makeBlur(w0, 4, 10) }
+            wallBlurImg = b.asImageBitmap()
         }
     }
     // Low = tiny + very soft (frosted). Medium / High keep more detail so the lens has something to bend.
@@ -221,6 +275,54 @@ fun LauncherApp(homeSignal: Int) {
         if (mode == 0) { ui.drawerP = to; return }
         scope.launch {
             animate(ui.drawerP, to, animationSpec = tween(if (mode == 1) 120 else 220)) { v, _ -> ui.drawerP = v }
+        }
+    }
+
+    fun openApp(pkg: String, bounds: Rect?) {
+        val mode = settings.animations.value
+        var bundle: Bundle? = null
+        try {
+            if (mode == 0) {
+                bundle = ActivityOptions.makeCustomAnimation(ctx, 0, 0).toBundle()
+            } else if (settings.openStyle.value == 0) {
+                val sx = if (bounds != null) bounds.left.toInt() else view.width / 2
+                val sy = if (bounds != null) bounds.top.toInt() else view.height / 2
+                val sw = if (bounds != null) bounds.width.toInt().coerceAtLeast(1) else 1
+                val sh = if (bounds != null) bounds.height.toInt().coerceAtLeast(1) else 1
+                bundle = ActivityOptions.makeScaleUpAnimation(view, sx, sy, sw, sh).toBundle()
+            } else {
+                val k = speedIndex(settings.openSpeed.value)
+                bundle = ActivityOptions.makeCustomAnimation(ctx, ENTER_ANIMS[k], EXIT_ANIMS[k]).toBundle()
+            }
+        } catch (e: Exception) {
+            bundle = null
+        }
+        launchApp(ctx, pkg, bundle)
+        recents = Prefs.pushRecent(ctx, pkg)
+        if (mode != 0) {
+            // launcher side: home gently zooms back and dims while the app opens
+            val mark = pauseNow
+            scope.launch {
+                val ms = ((if (mode == 1) 220f else 340f) / settings.openSpeed.value).toInt().coerceIn(60, 900)
+                animate(ui.openP, 1f, animationSpec = tween(ms)) { v, _ -> ui.openP = v }
+                delay(1400)
+                if (pauseNow == mark && ui.openP > 0f) {
+                    // the app never opened: come back
+                    animate(ui.openP, 0f, animationSpec = tween(200)) { v, _ -> ui.openP = v }
+                }
+            }
+        }
+    }
+    // coming back from an app: home zooms in smoothly (speed from settings)
+    LaunchedEffect(resumeSignal) {
+        if (ui.openP > 0f) {
+            val mode = settings.animations.value
+            if (mode == 0) {
+                ui.openP = 0f
+            } else {
+                val ms = ((if (mode == 1) 240f else 380f) / settings.closeSpeed.value).toInt().coerceIn(60, 1000)
+                animate(ui.openP, 0f, animationSpec = tween(ms)) { v, _ -> ui.openP = v }
+            }
         }
     }
 
@@ -351,7 +453,7 @@ fun LauncherApp(homeSignal: Int) {
 
     val onTap: (Item) -> Unit = { item ->
         when (item) {
-            is AppItem -> { launchApp(ctx, item.pkg) }
+            is AppItem -> { openApp(item.pkg, ui.cells[item.key]) }
             is FolderItem -> { ui.openFolder = item.key }
         }
     }
@@ -395,39 +497,56 @@ fun LauncherApp(homeSignal: Int) {
                     modifier = Modifier.fillMaxSize()
                 )
             }
+            // wallpaper blur: user slider, and it blurs in by itself as you swipe to the App Library
+            Box(
+                Modifier.fillMaxSize().drawBehind {
+                    val img = wallBlurImg
+                    if (img != null) {
+                        val libP = (pager.currentPage + pager.currentPageOffsetFraction - (pages.size - 1)).coerceIn(0f, 1f)
+                        val a = maxOf(settings.wallBlur.value, libP).coerceIn(0f, 1f)
+                        if (a > 0.01f) {
+                            drawImage(
+                                image = img,
+                                dstSize = IntSize(size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1)),
+                                alpha = a
+                            )
+                        }
+                    }
+                }
+            )
             Box(
                 Modifier.fillMaxSize().background(ScrimBrush)
-                    .drawBehind { drawRect(Color.Black.copy(alpha = settings.dim.value)) }
+                    .drawBehind {
+                        drawRect(Color.Black.copy(alpha = (settings.dim.value + 0.22f * ui.openP).coerceIn(0f, 0.9f)))
+                    }
             )
 
             Column(
                 Modifier.fillMaxSize()
-                    .then(
-                        if (level >= 2) Modifier.graphicsLayer {
-                            val sc = 1f - 0.06f * ui.drawerP
-                            scaleX = sc; scaleY = sc
-                        } else Modifier
-                    )
+                    .graphicsLayer {
+                        val sc = 1f - 0.05f * ui.openP - (if (level >= 2) 0.03f * ui.drawerP else 0f)
+                        scaleX = sc; scaleY = sc
+                    }
                     .windowInsetsPadding(WindowInsets.systemBars)
             ) {
-                // ---- Home pages (swipe up anywhere here -> app list) ----
+                // ---- Home pages (swipe DOWN anywhere here -> Spotlight search, like iOS) ----
                 Box(
                     Modifier.weight(1f).pointerInput(Unit) {
                         detectVerticalDragGestures(
                             onDragEnd = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
                             onDragCancel = { animateDrawer(if (ui.drawerP > 0.3f) 1f else 0f) },
                             onVerticalDrag = { change, dy ->
-                                if (!ui.editing && ui.dragKey == null && !ui.menuOpen) {
+                                if (!ui.editing && ui.dragKey == null && !ui.menuOpen && (dy > 0f || ui.drawerP > 0f)) {
                                     change.consume()
-                                    ui.drawerP = (ui.drawerP - dy / (size.height * 0.7f)).coerceIn(0f, 1f)
+                                    ui.drawerP = (ui.drawerP + dy / (size.height * 0.6f)).coerceIn(0f, 1f)
                                 }
                             }
                         )
                     }
                 ) {
                     HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = ui.dragKey == null) { p ->
-                        if (p < pages.size) HomePage(p, pages[p], model.layout.widgets.filter { it.page == p }, byPkg, ui, jiggle, weather, onTap, changeWidget, removeWidget, pages.size)
-                        else AppLibrary(apps) { launchApp(ctx, it) }
+                        if (p < pages.size) HomePage(p, pages[p], model.layout.widgets.filter { it.page == p }, byPkg, ui, jiggle, weather, onTap, changeWidget, removeWidget, pages.size) { weatherTick++ }
+                        else AppLibrary(apps) { openApp(it, null) }
                     }
                 }
 
@@ -454,7 +573,7 @@ fun LauncherApp(homeSignal: Int) {
                     ) {
                         if (settings.showSearch.value) {
                             Box(
-                                Modifier.width(128.dp).height(34.dp).frosted(17.dp)
+                                Modifier.width(128.dp).height(34.dp).frosted(17.dp, follow = settings.dockFlow.value)
                                     .pointerInput(Unit) { detectTapGestures { animateDrawer(1f) } },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -463,7 +582,7 @@ fun LauncherApp(homeSignal: Int) {
                         }
                         if (settings.showAi.value) {
                             Box(
-                                Modifier.size(34.dp).frosted(17.dp)
+                                Modifier.size(34.dp).frosted(17.dp, follow = settings.dockFlow.value)
                                     .pointerInput(Unit) {
                                         detectTapGestures {
                                             try {
@@ -486,7 +605,7 @@ fun LauncherApp(homeSignal: Int) {
                 // ---- Dock ----
                 Row(
                     Modifier.padding(horizontal = 12.dp).padding(top = 4.dp, bottom = 8.dp).fillMaxWidth()
-                        .heightIn(min = iconDp + 30.dp).frosted(32.dp).padding(vertical = 14.dp),
+                        .heightIn(min = iconDp + 30.dp).frosted(32.dp, follow = settings.dockFlow.value).padding(vertical = 14.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically
                 ) {
                     model.layout.dock.forEach { item ->
@@ -495,14 +614,12 @@ fun LauncherApp(homeSignal: Int) {
                 }
             }
 
-            // ---- App list ----
+            // ---- Spotlight search (iOS style) ----
             if (drawerVisible) {
-                AppDrawer(
-                    apps = apps, ui = ui, level = level,
-                    onLaunch = { launchApp(ctx, it); animateDrawer(0f) },
+                SpotlightSearch(
+                    apps = apps, recents = recents, ui = ui, level = level,
+                    onLaunch = { openApp(it, null); animateDrawer(0f) },
                     onClose = { animateDrawer(0f) },
-                    onHandleDrag = { dy -> ui.drawerP = (ui.drawerP - dy / 1400f).coerceIn(0f, 1f) },
-                    onHandleRelease = { animateDrawer(if (ui.drawerP > 0.7f) 1f else 0f) },
                     onWebSearch = { q ->
                         try {
                             val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
@@ -520,7 +637,7 @@ fun LauncherApp(homeSignal: Int) {
             if (folder != null) {
                 FolderPanel(
                     folder, byPkg, settings.animations.value,
-                    onLaunch = { launchApp(ctx, it); ui.openFolder = null },
+                    onLaunch = { openApp(it, null); ui.openFolder = null },
                     onPullOut = {
                         model.commit(model.layout.ungroup(folder.key, it))
                         if (folder.pkgs.size <= 2) ui.openFolder = null
@@ -597,6 +714,7 @@ fun LauncherApp(homeSignal: Int) {
                         settings.wallVer.value = settings.wallVer.value + 1
                     },
                     onResetLayout = { Prefs.clearLayout(ctx); tick++ },
+                    onSetDefault = { requestDefaultHome(ctx) },
                     onAddWidget = { ui.settingsOpen = false; ui.pickerOpen = true },
                     onResetWidgets = { model.commit(model.layout.copy(widgets = defaultWidgets())) }
                 )
@@ -628,7 +746,8 @@ fun GlassPill(text: String, enabled: Boolean = true, onClick: () -> Unit) {
 fun HomePage(
     page: Int, items: List<Item>, widgets: List<WidgetItem>, apps: Map<String, AppInfo>, ui: UiState,
     jiggle: State<Float>, weather: Weather?, onTap: (Item) -> Unit,
-    onWidgetChange: (WidgetItem) -> Unit, onWidgetRemove: (WidgetItem) -> Unit, pageCount: Int
+    onWidgetChange: (WidgetItem) -> Unit, onWidgetRemove: (WidgetItem) -> Unit, pageCount: Int,
+    onWeatherRefresh: () -> Unit
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
         val cellW = maxWidth / GRID_C
@@ -654,7 +773,7 @@ fun HomePage(
         }
         for (w in widgets) {
             key(w.id) {
-                WidgetSlot(w, widgets, page, pageCount, cellW, cellH, weather, ui, onWidgetChange, onWidgetRemove)
+                WidgetSlot(w, widgets, page, pageCount, cellW, cellH, weather, ui, onWidgetChange, onWidgetRemove, onWeatherRefresh)
             }
         }
     }
@@ -665,7 +784,7 @@ fun HomePage(
 fun WidgetSlot(
     w: WidgetItem, onPage: List<WidgetItem>, page: Int, pageCount: Int,
     cellW: Dp, cellH: Dp, weather: Weather?, ui: UiState,
-    onChange: (WidgetItem) -> Unit, onRemove: (WidgetItem) -> Unit
+    onChange: (WidgetItem) -> Unit, onRemove: (WidgetItem) -> Unit, onWeatherRefresh: () -> Unit
 ) {
     val st = LocalSettings.current
     val density = LocalDensity.current
@@ -698,7 +817,9 @@ fun WidgetSlot(
         val pad = 5.dp
         val inner = Modifier.fillMaxSize().padding(pad)
         when (w.kind) {
-            "weather" -> WeatherWidget(weather, st.tempF.value, wide, inner)
+            "weather" -> Box(
+                Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { if (!ui.editing) onWeatherRefresh() } }
+            ) { WeatherWidget(weather, st.tempF.value, wide, inner) }
             "battery" -> BatteryWidget(wide, inner)
             "media" -> MediaWidget(inner)
             "clock" -> ClockWidget(wide, inner)
@@ -860,10 +981,10 @@ fun FolderPanel(
     val appear = remember { Animatable(if (anim == 2) 0f else 1f) }
     LaunchedEffect(Unit) { if (anim == 2) appear.animateTo(1f, tween(170)) }
     Box(
-        Modifier.fillMaxSize().background(Color.Black.copy(.38f))
-            .pointerInput(name) { detectTapGestures { onClose(name) } },
+        Modifier.fillMaxSize().pointerInput(name) { detectTapGestures { onClose(name) } },
         contentAlignment = Alignment.Center
     ) {
+        FrostedBackdrop(Modifier.fillMaxSize(), 0.30f)
         Column(
             Modifier.padding(horizontal = 26.dp).fillMaxWidth()
                 .graphicsLayer { val s = 0.9f + 0.1f * appear.value; scaleX = s; scaleY = s }
@@ -904,117 +1025,121 @@ fun FolderPanel(
     }
 }
 
+private fun letterOf(label: String): Char {
+    val ch = label.firstOrNull()?.uppercaseChar()
+    return if (ch != null && ch.isLetter()) ch else '#'
+}
+
 @Composable
-fun AppDrawer(
-    apps: List<AppInfo>, ui: UiState, level: Int,
-    onLaunch: (String) -> Unit, onClose: () -> Unit,
-    onHandleDrag: (Float) -> Unit, onHandleRelease: () -> Unit, onWebSearch: (String) -> Unit
+fun AppRow(a: AppInfo, glassIcons: Boolean, onLaunch: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().glass(16.dp, .10f)
+            .pointerInput(a.pkg) { detectTapGestures { onLaunch(a.pkg) } }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Image(bitmap = a.pick(glassIcons), contentDescription = null, modifier = Modifier.size(44.dp))
+        Text(a.label, color = Color.White, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 14.dp))
+    }
+}
+
+/**
+ * iOS-style Spotlight: pull the home screen DOWN (or tap Search). The backdrop is the wallpaper itself
+ * blurring in place; there is no sliding panel.
+ */
+@Composable
+fun SpotlightSearch(
+    apps: List<AppInfo>, recents: List<String>, ui: UiState, level: Int,
+    onLaunch: (String) -> Unit, onClose: () -> Unit, onWebSearch: (String) -> Unit
 ) {
     val st = LocalSettings.current
-    val iconDp = st.iconSize.value.dp
+    val glassIcons = st.iconGlass.value
     var q by remember { mutableStateOf("") }
-    val list = remember(q, apps) {
-        if (q.isBlank()) apps else apps.filter { it.label.contains(q.trim(), ignoreCase = true) }
+    val byPkg = remember(apps) { apps.associateBy { it.pkg } }
+    val results = remember(q, apps) {
+        if (q.isBlank()) emptyList() else apps.filter { it.label.contains(q.trim(), ignoreCase = true) }
     }
-    val gridState = rememberLazyGridState()
-    val scope = rememberCoroutineScope()
-    val firstIdx = remember(apps) {
-        val m = LinkedHashMap<Char, Int>()
-        apps.forEachIndexed { i, a ->
-            val ch = a.label.firstOrNull()?.uppercaseChar()
-            val c = if (ch != null && ch.isLetter()) ch else '#'
-            if (!m.containsKey(c)) m[c] = i
-        }
-        m
+    val suggestions = remember(recents, apps) {
+        val r = recents.mapNotNull { byPkg[it] }
+        if (r.isEmpty()) apps.take(8) else r
     }
-
-    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
-        // The backdrop stays fixed on the screen and fades in: the home screen itself blurs (no sliding sticker)
-        FrostedBackdrop(Modifier.fillMaxSize(), 0.5f) { ui.drawerP }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(150)
+        try { focus.requestFocus() } catch (e: Exception) { }
+    }
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onClose() } }) {
+        FrostedBackdrop(Modifier.fillMaxSize(), 0.45f) { ui.drawerP }
         Column(
             Modifier.fillMaxSize()
                 .graphicsLayer {
-                    translationY = (1f - ui.drawerP) * size.height * 0.28f
+                    val sc = 0.97f + 0.03f * ui.drawerP
+                    scaleX = sc; scaleY = sc
                     if (level >= 2) alpha = ui.drawerP
                 }
                 .windowInsetsPadding(WindowInsets.systemBars)
+                .imePadding()
+                .padding(horizontal = 16.dp)
         ) {
-            Box(
-                Modifier.fillMaxWidth().height(30.dp)
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragEnd = { onHandleRelease() }, onDragCancel = { onHandleRelease() },
-                            onVerticalDrag = { c, dy -> c.consume(); onHandleDrag(dy) }
-                        )
-                    }
-                    .pointerInput(Unit) { detectTapGestures { onClose() } },
-                contentAlignment = Alignment.Center
+            Row(
+                Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Box(Modifier.size(width = 38.dp, height = 4.dp).clip(CircleShape).background(Color.White.copy(.5f)))
-            }
-            Box(
-                Modifier.padding(horizontal = 16.dp).fillMaxWidth().glass(18.dp, .18f)
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-            ) {
-                if (q.isEmpty()) Text("Search apps", color = Color.White.copy(.65f), fontSize = 15.sp)
-                BasicTextField(
-                    value = q, onValueChange = { q = it }, singleLine = true,
-                    cursorBrush = SolidColor(Color.White),
-                    textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    Modifier.weight(1f).glass(18.dp, .20f)
+                        .pointerInput(Unit) { detectTapGestures { } }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    if (q.isEmpty()) Text("Search", color = Color.White.copy(.65f), fontSize = 16.sp)
+                    BasicTextField(
+                        value = q, onValueChange = { q = it }, singleLine = true,
+                        cursorBrush = SolidColor(Color.White),
+                        textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus)
+                    )
+                }
+                Text(
+                    "Cancel", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.pointerInput(Unit) { detectTapGestures { onClose() } }
                 )
             }
-            Box(Modifier.weight(1f)) {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4), state = gridState,
-                    contentPadding = PaddingValues(start = 10.dp, end = 30.dp, top = 10.dp, bottom = 24.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(list, key = { it.pkg }) { app ->
-                        Column(
-                            Modifier.padding(vertical = 8.dp).pointerInput(app.pkg) {
-                                detectTapGestures { onLaunch(app.pkg) }
-                            },
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Image(bitmap = app.pick(st.iconGlass.value), contentDescription = null, modifier = Modifier.size(iconDp))
-                            Text(app.label, style = LabelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 4.dp).width(iconDp + 14.dp))
-                        }
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                if (q.isBlank()) {
+                    item {
+                        Text("SUGGESTIONS", color = Color.White.copy(.7f), fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 4.dp))
                     }
-                    if (q.isNotBlank()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(
-                                "Search the web for \"" + q.trim() + "\"", color = Color.White, fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp).glass(16.dp, .16f)
-                                    .pointerInput(q) { detectTapGestures { onWebSearch(q.trim()) } }
-                                    .padding(vertical = 14.dp)
-                            )
-                        }
-                    }
-                }
-                if (q.isBlank() && firstIdx.size > 1) {
-                    val keys = firstIdx.keys.toList()
-                    Column(
-                        Modifier.align(Alignment.CenterEnd).width(26.dp).fillMaxHeight(0.8f)
-                            .pointerInput(keys) {
-                                detectTapGestures { o ->
-                                    val i = (o.y / size.height * keys.size).toInt().coerceIn(0, keys.size - 1)
-                                    scope.launch { gridState.scrollToItem(firstIdx[keys[i]] ?: 0) }
+                    listItems(suggestions.chunked(4)) { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            row.forEach { a ->
+                                Column(
+                                    Modifier.pointerInput(a.pkg) { detectTapGestures { onLaunch(a.pkg) } },
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Image(bitmap = a.pick(glassIcons), contentDescription = null, modifier = Modifier.size(56.dp))
+                                    Text(a.label, style = LabelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 4.dp).width(70.dp))
                                 }
                             }
-                            .pointerInput(keys) {
-                                detectDragGestures { change, _ ->
-                                    change.consume()
-                                    val i = (change.position.y / size.height * keys.size).toInt().coerceIn(0, keys.size - 1)
-                                    scope.launch { gridState.scrollToItem(firstIdx[keys[i]] ?: 0) }
-                                }
-                            },
-                        verticalArrangement = Arrangement.SpaceEvenly,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        keys.forEach { Text(it.toString(), color = Color.White.copy(.8f), fontSize = 10.sp) }
+                            repeat(4 - row.size) { Spacer(Modifier.width(70.dp)) }
+                        }
+                    }
+                } else {
+                    listItems(results, key = { it.pkg }) { a -> AppRow(a, glassIcons, onLaunch) }
+                    item {
+                        Text(
+                            "Search the web for \"" + q.trim() + "\"", color = Color.White, fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().glass(16.dp, .16f)
+                                .pointerInput(q) { detectTapGestures { onWebSearch(q.trim()) } }
+                                .padding(vertical = 14.dp)
+                        )
                     }
                 }
             }
@@ -1022,29 +1147,110 @@ fun AppDrawer(
     }
 }
 
+/** A-Z list with section letters and an index on the right (what iOS shows when you search the App Library). */
+@Composable
+fun AlphaList(apps: List<AppInfo>, q: String, glassIcons: Boolean, onLaunch: (String) -> Unit) {
+    val list = remember(apps, q) {
+        if (q.isBlank()) apps else apps.filter { it.label.contains(q.trim(), ignoreCase = true) }
+    }
+    val grouped = remember(list) { list.groupBy { letterOf(it.label) }.toSortedMap() }
+    val index = remember(grouped) {
+        val m = LinkedHashMap<Char, Int>()
+        var i = 0
+        for ((k, v) in grouped) { m[k] = i; i += 1 + v.size }
+        m
+    }
+    val state = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = state, modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            contentPadding = PaddingValues(end = 28.dp, bottom = 24.dp)
+        ) {
+            for ((k, v) in grouped) {
+                item(key = "h$k") {
+                    Text(k.toString(), color = Color.White.copy(.75f), fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 6.dp, top = 8.dp))
+                }
+                listItems(v, key = { it.pkg }) { a -> AppRow(a, glassIcons, onLaunch) }
+            }
+        }
+        val keys = index.keys.toList()
+        if (q.isBlank() && keys.size > 1) {
+            Column(
+                Modifier.align(Alignment.CenterEnd).width(26.dp).fillMaxHeight(0.8f)
+                    .pointerInput(keys) {
+                        detectTapGestures { o ->
+                            val i = (o.y / size.height * keys.size).toInt().coerceIn(0, keys.size - 1)
+                            scope.launch { state.scrollToItem(index[keys[i]] ?: 0) }
+                        }
+                    }
+                    .pointerInput(keys) {
+                        detectDragGestures { change, _ ->
+                            change.consume()
+                            val i = (change.position.y / size.height * keys.size).toInt().coerceIn(0, keys.size - 1)
+                            scope.launch { state.scrollToItem(index[keys[i]] ?: 0) }
+                        }
+                    },
+                verticalArrangement = Arrangement.SpaceEvenly,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                keys.forEach { Text(it.toString(), color = Color.White.copy(.8f), fontSize = 10.sp) }
+            }
+        }
+    }
+}
+
+/** iOS-style App Library: category tiles; tap the search field to get the A-Z list. */
 @Composable
 fun AppLibrary(apps: List<AppInfo>, onLaunch: (String) -> Unit) {
     val st = LocalSettings.current
+    val focusManager = LocalFocusManager.current
+    var searching by remember { mutableStateOf(false) }
+    var q by remember { mutableStateOf("") }
     val groups = remember(apps) { apps.groupBy { it.group }.toList().sortedBy { it.first } }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        Text(
-            "App Library",
-            style = TextStyle(
-                color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold,
-                shadow = Shadow(Color.Black.copy(.45f), Offset(0f, 2f), 6f)
-            ),
-            modifier = Modifier.padding(start = 4.dp, bottom = 14.dp)
-        )
-        groups.chunked(2).forEach { pair ->
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                pair.forEach { g -> LibraryFolder(g.first, g.second, st.iconGlass.value, onLaunch, Modifier.weight(1f)) }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(Modifier.weight(1f).frosted(18.dp).padding(horizontal = 14.dp, vertical = 11.dp)) {
+                if (q.isEmpty()) Text("App Library", color = Color.White.copy(.75f), fontSize = 15.sp)
+                BasicTextField(
+                    value = q, onValueChange = { q = it; searching = true }, singleLine = true,
+                    cursorBrush = SolidColor(Color.White),
+                    textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) searching = true }
+                )
+            }
+            if (searching) {
+                Text(
+                    "Cancel", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.pointerInput(Unit) {
+                        detectTapGestures {
+                            q = ""
+                            searching = false
+                            focusManager.clearFocus()
+                        }
+                    }
+                )
+            }
+        }
+        if (searching) {
+            Box(Modifier.weight(1f)) { AlphaList(apps, q, st.iconGlass.value, onLaunch) }
+        } else {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                groups.chunked(2).forEach { pair ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        pair.forEach { g -> LibraryFolder(g.first, g.second, st.iconGlass.value, onLaunch, Modifier.weight(1f)) }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
             }
         }
     }

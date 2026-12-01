@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import kotlin.math.roundToInt
 
 @Immutable
@@ -21,13 +22,29 @@ private fun httpGet(u: String): String {
     }
 }
 
-/** Free, key-less services: ipwho.is (rough location) + Open-Meteo (forecast). Returns null on any failure. */
-fun fetchWeather(): Weather? {
+private class Loc(val lat: Double, val lon: Double, val city: String)
+
+/** Rough location from the IP address. Tries several free services; returns null when all fail. */
+private fun ipLocation(): Loc? {
+    try {
+        val o = JSONObject(httpGet("https://ipwho.is/"))
+        if (o.optBoolean("success", true) && o.has("latitude")) {
+            return Loc(o.getDouble("latitude"), o.getDouble("longitude"), o.optString("city", ""))
+        }
+    } catch (e: Exception) { }
+    try {
+        val o = JSONObject(httpGet("https://get.geojs.io/v1/ip/geo.json"))
+        return Loc(o.getString("latitude").toDouble(), o.getString("longitude").toDouble(), o.optString("city", ""))
+    } catch (e: Exception) { }
+    try {
+        val o = JSONObject(httpGet("https://ipapi.co/json/"))
+        return Loc(o.getDouble("latitude"), o.getDouble("longitude"), o.optString("city", ""))
+    } catch (e: Exception) { }
+    return null
+}
+
+private fun forecast(lat: Double, lon: Double, city: String): Weather? {
     return try {
-        val loc = JSONObject(httpGet("https://ipwho.is/"))
-        val lat = loc.getDouble("latitude")
-        val lon = loc.getDouble("longitude")
-        val city = loc.optString("city", "")
         val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
             "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min" +
             "&timezone=auto&forecast_days=1"
@@ -42,6 +59,46 @@ fun fetchWeather(): Weather? {
             cur.getInt("weather_code"),
             System.currentTimeMillis()
         )
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/**
+ * Free, key-less services (Open-Meteo). If [city] is set it is looked up by name,
+ * otherwise the location is guessed from the IP. Returns null on any failure.
+ */
+fun fetchWeather(city: String): Weather? {
+    return try {
+        var lat = 0.0
+        var lon = 0.0
+        var name = city
+        var found = false
+        if (city.isNotBlank()) {
+            try {
+                val g = JSONObject(
+                    httpGet("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + URLEncoder.encode(city, "UTF-8"))
+                )
+                val arr = g.optJSONArray("results")
+                if (arr != null && arr.length() > 0) {
+                    val o = arr.getJSONObject(0)
+                    lat = o.getDouble("latitude")
+                    lon = o.getDouble("longitude")
+                    name = o.optString("name", city)
+                    found = true
+                }
+            } catch (e: Exception) { }
+        }
+        if (!found) {
+            val loc = ipLocation()
+            if (loc == null) {
+                null
+            } else {
+                forecast(loc.lat, loc.lon, if (loc.city.isNotBlank()) loc.city else city)
+            }
+        } else {
+            forecast(lat, lon, name)
+        }
     } catch (e: Exception) {
         null
     }

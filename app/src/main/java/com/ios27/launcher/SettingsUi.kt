@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,7 +30,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -91,12 +94,13 @@ fun ToggleRow(label: String, pref: BoolPref) {
 }
 
 @Composable
-fun SliderPrefRow(label: String, pref: FloatPref, min: Float = 0f, max: Float = 1f) {
+fun SliderPrefRow(label: String, pref: FloatPref, min: Float = 0f, max: Float = 1f, speed: Boolean = false) {
     val norm = ((pref.value - min) / (max - min)).coerceIn(0f, 1f)
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, color = Color.White, fontSize = 15.sp)
-            Text("${(norm * 100).roundToInt()}%", color = Color.White.copy(.7f), fontSize = 13.sp)
+            val shown = if (speed) "${(pref.value * 10).roundToInt() / 10f}x" else "${(norm * 100).roundToInt()}%"
+            Text(shown, color = Color.White.copy(.7f), fontSize = 13.sp)
         }
         GlassSlider(norm) { n -> pref.value = min + (max - min) * n }
     }
@@ -123,6 +127,22 @@ fun ChoiceRow(label: String, options: List<String>, selected: Int, onSelect: (In
 }
 
 @Composable
+fun TextPrefRow(label: String, hint: String, pref: StrPref) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, color = Color.White, fontSize = 15.sp)
+        Box(Modifier.fillMaxWidth().glass(14.dp, .14f).padding(horizontal = 14.dp, vertical = 11.dp)) {
+            if (pref.value.isEmpty()) Text(hint, color = Color.White.copy(.5f), fontSize = 15.sp)
+            BasicTextField(
+                value = pref.value, onValueChange = { pref.value = it.take(40) }, singleLine = true,
+                cursorBrush = SolidColor(Color.White),
+                textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
 fun ButtonRow(label: String, onClick: () -> Unit) {
     Text(
         label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
@@ -137,6 +157,7 @@ fun ButtonRow(label: String, onClick: () -> Unit) {
 fun SettingsScreen(
     st: Settings, onClose: () -> Unit, onPickWallpaper: () -> Unit,
     onResetWallpaper: () -> Unit, onResetLayout: () -> Unit,
+    onSetDefault: () -> Unit,
     onAddWidget: () -> Unit, onResetWidgets: () -> Unit
 ) {
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
@@ -172,6 +193,22 @@ fun SettingsScreen(
                     ChoiceRow("Glass tint", listOf("Dark", "Light"), if (st.tintDark.value) 0 else 1) {
                         st.tintDark.value = it == 0
                     }
+                    ToggleRow("Dock glass follows the swipe", st.dockFlow)
+                    Text(
+                        "Off (default): the dock and search pill stay calm while the pages move.",
+                        color = Color.White.copy(.6f), fontSize = 12.sp
+                    )
+                }
+                SectionCard("APP OPEN / CLOSE ANIMATION") {
+                    ChoiceRow("Style", listOf("Zoom from icon", "Smooth fade-zoom"), st.openStyle.value) {
+                        st.openStyle.value = it
+                    }
+                    SliderPrefRow("Open speed", st.openSpeed, 0.5f, 2f, speed = true)
+                    SliderPrefRow("Close speed", st.closeSpeed, 0.5f, 2f, speed = true)
+                    Text(
+                        "Works with every graphics level. Smooth fade-zoom follows your speed exactly. Zoom from icon uses Android's own window animation, so its speed also follows Android's animation scale. Close speed sets how fast the home screen zooms back. Animations = Off (Performance) turns everything off.",
+                        color = Color.White.copy(.6f), fontSize = 12.sp
+                    )
                 }
                 SectionCard("HOME SCREEN") {
                     ChoiceRow("Icon style", listOf("Glass", "Original"), if (st.iconGlass.value) 0 else 1) {
@@ -192,11 +229,17 @@ fun SettingsScreen(
                     ChoiceRow("Temperature", listOf("\u00B0C", "\u00B0F"), if (st.tempF.value) 1 else 0) {
                         st.tempF.value = it == 1
                     }
+                    TextPrefRow("Weather city", "Auto (from your connection)", st.weatherCity)
                 }
                 SectionCard("WALLPAPER") {
                     ButtonRow("Choose photo", onPickWallpaper)
                     ButtonRow("Reset to default", onResetWallpaper)
+                    SliderPrefRow("Wallpaper blur", st.wallBlur)
                     SliderPrefRow("Dim", st.dim, 0f, 0.6f)
+                    Text(
+                        "The wallpaper also blurs by itself when you open the App Library or Search.",
+                        color = Color.White.copy(.6f), fontSize = 12.sp
+                    )
                 }
                 SectionCard("PERFORMANCE") {
                     ChoiceRow("Animations", listOf("Off", "Reduced", "Full"), st.animations.value) {
@@ -209,6 +252,13 @@ fun SettingsScreen(
                 }
                 SectionCard("LAYOUT") {
                     ButtonRow("Reset home layout", onResetLayout)
+                }
+                SectionCard("DEFAULT LAUNCHER") {
+                    ButtonRow("Set Glass Launcher as default", onSetDefault)
+                    Text(
+                        "Use this button (not \"Just once\") so Android keeps Glass Launcher as your home app.",
+                        color = Color.White.copy(.6f), fontSize = 12.sp
+                    )
                 }
             }
         }
